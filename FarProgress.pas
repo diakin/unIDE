@@ -1,14 +1,12 @@
 unit FarProgress;
 
 // ---------------------------------------------------------------------------
-//  Стандартное окно хода операции Windows (IProgressDialog, shell32) для
-//  unIDE FAR: распаковка и упаковка архивов (7z.exe). То же окно, что
-//  Windows показывает при копировании файлов, но ход задаёт программа.
-//  Окно живёт в своём потоке оболочки: перерисовывается само, пока unIDE
-//  читает вывод 7z.exe по таймеру. Кнопка «Отмена» - Cancelled.
-//
-//  Окно появляется не сразу: оболочка сама показывает его, если операция
-//  идёт дольше пары секунд (короткие распаковки - без окна).
+//  Окно хода операции для unIDE FAR / uniFAR: распаковка и упаковка архивов
+//  (7z.exe) и операции FTP. До b.82 это было стандартное окно Windows
+//  (IProgressDialog); теперь здесь только данные окна (заголовок, две
+//  строки, проценты, отмена), а рисует его UnFar (DrawOpProgress) в стиле
+//  FAR, поверх панелей. Esc в окне - Cancel, его видит Cancelled.
+//  OnChange - что-то изменилось, окно перерисовать.
 // ---------------------------------------------------------------------------
 
 // Free Pascal (uniFAR): исходник в кодировке Windows-1251 - строки с
@@ -18,44 +16,37 @@ unit FarProgress;
 interface
 
 uses
-  Windows, SysUtils, ActiveX;
+  Windows, SysUtils, Classes;
 
 type
-  IFarProgressDialog = interface(IUnknown)
-    ['{EBBC7C04-315E-11D2-B62F-006097DF5BD4}']
-    function StartProgressDialog(AParent: HWND; AEnableModeless: IUnknown;
-      AFlags: DWORD; AReserved: Pointer): HResult; stdcall;
-    function StopProgressDialog: HResult; stdcall;
-    function SetTitle(ATitle: PWideChar): HResult; stdcall;
-    function SetAnimation(AInstance: THandle; AAnimationId: UINT): HResult;
-      stdcall;
-    function HasUserCancelled: BOOL; stdcall;
-    function SetProgress(ACompleted, ATotal: DWORD): HResult; stdcall;
-    function SetProgress64(ACompleted, ATotal: Int64): HResult; stdcall;
-    function SetLine(ALineNum: DWORD; AText: PWideChar; ACompactPath: BOOL;
-      AReserved: Pointer): HResult; stdcall;
-    function SetCancelMsg(ACancelMsg: PWideChar; AReserved: Pointer): HResult;
-      stdcall;
-    function Timer(AAction: DWORD; AReserved: Pointer): HResult; stdcall;
-  end;
-
   TFarProgress = class
   private
-    FDialog: IFarProgressDialog;
-    FComInit: Boolean;
-    FPercent: Integer;
+    FActive: Boolean;
+    FCancelled: Boolean;
+    FTitle: WideString;
+    FLine1: WideString;
     FLine2: WideString;
+    FPercent: Integer;
+    FOnChange: TNotifyEvent;
+    procedure Changed;
   public
     destructor Destroy; override;
-    // Показать (оболочка покажет окно, если операция затянется). False -
-    // окна нет (COM недоступен) - работа идёт без него
+    // Показать окно. AParent не нужен (окно рисует UnFar), оставлен, чтобы
+    // вызовы не менялись. Всегда True
     function Start(AParent: HWND; const ATitle, ALine1: WideString): Boolean;
     procedure SetPercent(APercent: Integer);
-    // Вторая строка - обычно имя файла (длинный путь сокращается)
+    // Вторая строка - обычно имя файла (длинный путь сокращает UnFar)
     procedure SetLine2(const AText: WideString);
+    // Esc в окне: отмену заберёт тот, кто ведёт работу (Cancelled)
+    procedure Cancel;
     function Cancelled: Boolean;
     procedure Stop;
     function Active: Boolean;
+    property Title: WideString read FTitle;
+    property Line1: WideString read FLine1;
+    property Line2: WideString read FLine2;
+    property Percent: Integer read FPercent;
+    property OnChange: TNotifyEvent read FOnChange write FOnChange;
   end;
 
 // Из вывода 7z.exe -bsp1 ('  42% 3 - папка\файл', строки через #8 / #13):
@@ -65,94 +56,77 @@ function FarParse7zProgress(const ARaw: string; var APercent: Integer;
 
 implementation
 
-const
-  ClsidProgressDialog: TGUID = '{F8383852-FCD3-11D1-A6B9-006097DF5BD4}';
-  ProgDlgNormal = $00000000;
-  ProgDlgAutoTime = $00000002;
-  ProgDlgNoMinimize = $00000008;
-  ProgDlgTimerReset = $00000001;    // PDTIMER_RESET
-
 destructor TFarProgress.Destroy;
 begin
+  FOnChange := nil;
   Stop;
   inherited Destroy;
 end;
 
+procedure TFarProgress.Changed;
+begin
+  if Assigned(FOnChange) then
+    FOnChange(Self);
+end;
+
 function TFarProgress.Start(AParent: HWND; const ATitle,
   ALine1: WideString): Boolean;
-var
-  InitResult: HResult;
-  Unknown: IUnknown;
 begin
-  Result := False;
-  Stop;
-  InitResult := CoInitialize(nil);
-  // S_OK и S_FALSE (уже инициализирован) - парный CoUninitialize нужен
-  FComInit := (InitResult = S_OK) or (InitResult = S_FALSE);
-  if (CoCreateInstance(ClsidProgressDialog, nil, CLSCTX_INPROC_SERVER,
-     IUnknown, Unknown) <> S_OK) or (Unknown = nil) or
-     (Unknown.QueryInterface(IFarProgressDialog, FDialog) <> S_OK) then
-  begin
-    FDialog := nil;
-    if FComInit then
-      CoUninitialize;
-    FComInit := False;
-    Exit;
-  end;
-  FPercent := -1;
+  FActive := True;
+  FCancelled := False;
+  FTitle := ATitle;
+  FLine1 := ALine1;
   FLine2 := '';
-  FDialog.SetTitle(PWideChar(ATitle));
-  FDialog.SetLine(1, PWideChar(ALine1), False, nil);
-  FDialog.SetCancelMsg(PWideChar(WideString('Прерываю...')), nil);
-  FDialog.SetProgress(0, 100);
-  FDialog.StartProgressDialog(AParent, nil, ProgDlgNormal or ProgDlgAutoTime
-    or ProgDlgNoMinimize, nil);
-  FDialog.Timer(ProgDlgTimerReset, nil);
+  FPercent := 0;
+  Changed;
   Result := True;
 end;
 
 procedure TFarProgress.SetPercent(APercent: Integer);
 begin
-  if (FDialog = nil) or (APercent = FPercent) then
-    Exit;
   if APercent < 0 then
     APercent := 0;
   if APercent > 100 then
     APercent := 100;
+  if not FActive or (APercent = FPercent) then
+    Exit;
   FPercent := APercent;
-  FDialog.SetProgress(APercent, 100);
+  Changed;
 end;
 
 procedure TFarProgress.SetLine2(const AText: WideString);
 begin
-  if (FDialog = nil) or (AText = FLine2) then
+  if not FActive or (AText = FLine2) then
     Exit;
   FLine2 := AText;
-  FDialog.SetLine(2, PWideChar(AText), True, nil);
+  Changed;
+end;
+
+procedure TFarProgress.Cancel;
+begin
+  if not FActive then
+    Exit;
+  FCancelled := True;
+  Changed;
 end;
 
 function TFarProgress.Cancelled: Boolean;
 begin
-  Result := (FDialog <> nil) and FDialog.HasUserCancelled;
+  Result := FActive and FCancelled;
 end;
 
 procedure TFarProgress.Stop;
 begin
-  if FDialog <> nil then
-  begin
-    FDialog.StopProgressDialog;
-    FDialog := nil;
-  end;
-  if FComInit then
-  begin
-    CoUninitialize;
-    FComInit := False;
-  end;
+  if not FActive then
+    Exit;
+  FActive := False;
+  FCancelled := False;
+  Changed;
 end;
 
 function TFarProgress.Active: Boolean;
 begin
-  Result := FDialog <> nil;
+  Result := FActive;
 end;
 
 function FarParse7zProgress(const ARaw: string; var APercent: Integer;

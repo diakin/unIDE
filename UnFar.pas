@@ -200,6 +200,14 @@ unit UnFar;
 //      о слиянии папок; F8 / Shift+Del - Delete folder (папка не пуста:
 //      Delete, All, Skip, Cancel) и Warning о файле только для чтения
 //      (Delete, All, Skip, Skip all, Cancel). Esc в этих окнах - Cancel.
+//    - b.82: операции с файлами без SHFileOperation (FarFileOp): копирование,
+//      перенос, удаление, перенос распакованного - своим кодом, порциями
+//      по таймеру; окно хода в стиле FAR (файл, всего байт, файлов, время,
+//      скорость), ошибки - окно Error (Retry, Skip, Skip all, Cancel), Esc -
+//      вопрос о прерывании. Ход распаковки, упаковки и FTP - то же окно
+//      вместо окна Windows (FarProgress). 7z.exe - свой процесс, отдельно
+//      от командной строки: архив открывается, пока работает запущенная
+//      из командной строки программа.
 //  Остальные клавиши FAR пока сообщают в строке состояния, что не сделаны
 //  (F2, F12 - заглушки по плану).
 //
@@ -233,10 +241,10 @@ uses
   Windows, Messages, SysUtils, Classes, Graphics, Controls, ExtCtrls,
   IniBuf, SzSetup, ProcRun, FarFind, FarVolumes, FarFtp, FarProgress,
   ClrScheme, SchemeLine, FarEdit, FarViewer, FarHelp, SchemeFiles,
-  SchemeData{$IFDEF FPC}, uRegExpr{$ENDIF};
+  SchemeData, FarFileOp{$IFDEF FPC}, uRegExpr{$ENDIF};
 
 const
-  FarBuild = 'b.81';
+  FarBuild = 'b.82';
   // После копирования полного пути копипаста не работает столько мс (по
   // умолчанию; задаётся в F9 - Options - Panel settings), предел - 60 с
   FarPathCopyPauseDefault = 3000;
@@ -279,6 +287,9 @@ type
   end;
   TFarCopySteps = array of TFarCopyStep;
 
+  // Чья операция FarFileOp идёт (что делать в конце)
+  TFarOpUse = (ouCopy, ouDelete);
+
   // Открытый диалог: копирование, перенос, папка, удаление
   TFarDlgKind = (fdNone, fdCopy, fdMove, fdMkDir, fdDelete, fdEditNew,
     fdArcExtract, fdPassword, fdSzOffer, fdSzProgress, fdSzFail, fdArcAdd,
@@ -288,7 +299,7 @@ type
     fdFtpCopy, fdFtpMkDir, fdFtpDelFiles, fdFtpOverwrite, fdAttr,
     fdOverwrite, fdOverRename, fdEditReplace, fdEditReplAsk,
     fdSelectMask, fdDeselectMask, fdFtpAbort, fdPanelSettings,
-    fdDelFolder, fdDelReadOnly);
+    fdDelFolder, fdDelReadOnly, fdOpError, fdOpAbort);
 
   // Строка окна с несколькими полями (Shift+F1): поле ввода или выбор из
   // нескольких значений
@@ -740,10 +751,13 @@ type
     FArcJobLevel: Integer;
     FArcJobExists: Boolean;       // архив был до упаковки (дополняется)
     FArcAddPercent: Integer;
-    // Окно хода распаковки / упаковки (IProgressDialog Windows)
+    // Окно хода распаковки / упаковки (рисует DrawOpProgress)
     FArcProgress: TFarProgress;
-    // Вывод процесса не в окно, а в буфер (7z.exe: список архива, ошибки)
-    FProcCapture: Boolean;
+    // 7z.exe - свой процесс, отдельно от команды командной строки
+    // (FCmdProc): архив открывается, пока та работает
+    FArcProc: TProcRun;
+    FArcTimer: TTimer;
+    // Вывод 7z.exe - в буфер (список архива, ход, ошибки)
     FProcRaw: string;
     // Linux: вывод в UTF-8 - конец куска с неполным символом ждёт
     // следующего куска
@@ -817,6 +831,15 @@ type
     FCaretTimer: TTimer;
     FCaretOn: Boolean;
     FBusy: Boolean;               // идёт операция с файлами
+    // Операция с файлами (FarFileOp): идёт порциями по таймеру, окно хода -
+    // DrawOpProgress, ошибки - окно fdOpError
+    FOpJob: TFarFileOp;
+    FOpUse: TFarOpUse;
+    FOpTimer: TTimer;
+    FOpStartTick: Cardinal;
+    FCopySkipCount: Integer;      // пропущено по ответам до начала
+    FCopyWorkCount: Integer;      // сколько шагов отдано операции
+    FDelSkipCount: Integer;
     // Меню (Alt+F1 / Alt+F2, Ctrl+F12, Alt+F12): рисуется поверх панелей
     FMenuKind: TFarMenuKind;
     FMenuTitle: WideString;
@@ -952,6 +975,8 @@ type
     procedure OutLine(const AText: WideString);
     procedure ProcTick(Sender: TObject);
     procedure ProcFinish(AKill: Boolean);
+    procedure ArcTick(Sender: TObject);
+    procedure ArcFinish(AKill: Boolean);
     function PromptText: WideString;
     // Щелчок по приглашению командной строки (путь перед '>')
     function PromptClickAt(AX, AY: Integer): Boolean;
@@ -1054,10 +1079,12 @@ type
     procedure CopyAnswer(AButton: Integer; ARemember: Boolean);
     procedure CopyRenameAnswer(AConfirmed: Boolean; const AText: WideString);
     procedure CopyRun;
+    procedure CopyFinish(AJob: TFarFileOp);
     procedure CopyArcDrop;
     procedure DelAskNext;
     procedure DelAnswer(AButton: Integer);
     procedure DelRun;
+    procedure DelFinish(AJob: TFarFileOp);
     procedure FtpRunOp;
     procedure FtpAskMkDir;
     procedure FtpMkDirConfirm(const AText: WideString);
@@ -1296,8 +1323,24 @@ type
     procedure EditCurrent;
     procedure StartEditNew;
     procedure DoEditNew(const AName: WideString);
-    function RunShellOp(AFunc: UINT; const AFrom, ATo: WideString;
-      AFlags: Word; var AAborted: Boolean): Boolean;
+    // Операции с файлами (FarFileOp): запуск, порции, ошибки, конец
+    procedure OpStart(AJob: TFarFileOp; AUse: TFarOpUse);
+    procedure OpTick(Sender: TObject);
+    procedure OpShowError;
+    procedure OpAnswer(AButton: Integer);
+    procedure OpFinish;
+    function OpShown: Boolean;
+    function OpKey(AKey: Word; AShift, ACtrl, AAlt: Boolean): Boolean;
+    function OpTitle: WideString;
+    procedure ProgressChanged(Sender: TObject);
+    procedure DrawOpProgress;
+    procedure DrawOpBox(AInnerRows: Integer; const ATitle: WideString;
+      var ABoxLeft, ABoxW, AInnerLeft, AInnerW, AFirstRow: Integer);
+    procedure DrawOpSep(ABoxLeft, ABoxW, ARow: Integer;
+      const AText: WideString);
+    procedure DrawOpBar(ACol, ARow, AWidth, APercent: Integer);
+    procedure DrawFileOpProgress;
+    procedure DrawSimpleProgress(AProgress: TFarProgress);
     procedure AfterOperation(const AFocusName: WideString);
     procedure WatchTick(Sender: TObject);
     procedure CaretTick(Sender: TObject);
@@ -1532,14 +1575,10 @@ const
   FarDlgTitleCopy = 'Copy';
   FarDlgTitleMove = 'Rename/Move';
 
-  // SHFileOperation
-  FarFoMove = 1;
-  FarFoCopy = 2;
-  FarFoDelete = 3;
-  FarFofMultiDestFiles = $1;
-  FarFofNoConfirmation = $10;
-  FarFofAllowUndo = $40;
-  FarFofNoConfirmMkDir = $200;
+  // Операции с файлами: порция работы за тик таймера (мс) и через сколько
+  // мс показывать окно хода (короткая операция - без окна)
+  FarOpSliceMs = 60;
+  FarOpShowMs = 300;
 
   // FindFirstChangeNotification: имена файлов и папок, атрибуты, размер,
   // время записи
@@ -1583,8 +1622,6 @@ const
     'bzip2 tbz2 tbz xz txz zst lzma z taz cpio rpm deb xar wim swm esd ' +
     'iso udf img vhd vhdx vmdk vdi qcow qcow2 dmg squashfs cramfs 001 r00 ' +
     'chm msi jar apk xpi war ear ';
-  FarFofSilent = $4;
-  FarFofNoErrorUI = $400;
   FarArcTempDir = 'unIDE_far';
   // Разделитель папок в путях на диске (внутри архива - всегда '\')
   FarSep = {$IFDEF UNIX}'/'{$ELSE}'\'{$ENDIF};
@@ -1638,19 +1675,6 @@ type
 
   TFarInt64Ptr = ^Int64;
 
-  // SHFILEOPSTRUCTW: в 32-битной Windows без выравнивания (packed,
-  // pshpack1 в shellapi.h), в 64-битной - обычное выравнивание (pshpack8):
-  // packed там сдвигает поля после Func, и SHFileOperation падает
-  TFarShFileOp = {$IFDEF CPU64}record{$ELSE}packed record{$ENDIF}
-    Wnd: HWND;
-    Func: UINT;
-    From: PWideChar;
-    Dest: PWideChar;
-    Flags: Word;
-    AnyAborted: BOOL;
-    NameMappings: Pointer;
-    ProgressTitle: PWideChar;
-  end;
 
 // W-функции Windows - свои объявления, чтобы не зависеть от того, как они
 // описаны в Windows.pas Delphi 7
@@ -1683,8 +1707,6 @@ function FarMultiToWide(ACodePage: UINT; AFlags: DWORD; AMulti: PAnsiChar;
   external {$IFDEF UNIX}name 'unidewin_MultiByteToWideChar'{$ELSE}'kernel32.dll' name 'MultiByteToWideChar'{$ENDIF};
 function FarCreateDir(APath: PWideChar; ASecurity: Pointer): BOOL; stdcall;
   external {$IFDEF UNIX}name 'unidewin_CreateDirectoryW'{$ELSE}'kernel32.dll' name 'CreateDirectoryW'{$ENDIF};
-function FarShFileOperation(var AOp: TFarShFileOp): Integer; stdcall;
-  external {$IFDEF UNIX}name 'unidewin_SHFileOperationW'{$ELSE}'shell32.dll' name 'SHFileOperationW'{$ENDIF};
 function FarMessageBox(AWnd: HWND; AText, ACaption: PWideChar;
   AType: UINT): Integer; stdcall; external {$IFDEF UNIX}name 'unidewin_MessageBoxW'{$ELSE}'user32.dll' name 'MessageBoxW'{$ENDIF};
 function FarGetAncestor(AWnd: HWND; AFlags: UINT): HWND; stdcall;
@@ -1859,25 +1881,10 @@ begin
 end;
 
 // Удалить папку ADir (с '\' в конце или без) со всем содержимым, без
-// окон и сообщений; для временных папок архивов
+// окон и сообщений; для временных папок архивов (FarFileOp)
 procedure FarDeleteTree(const ADir: WideString);
-var
-  ShellOp: TFarShFileOp;
-  FromList: WideString;
 begin
-  FromList := ADir;
-  if (FromList <> '') and (FromList[Length(FromList)] = FarSep) then
-    SetLength(FromList, Length(FromList) - 1);
-  if (FromList = '') or not FarDirExists(FromList) then
-    Exit;
-  FromList := FromList + WideChar(#0) + WideChar(#0);
-  FillChar(ShellOp, SizeOf(ShellOp), 0);
-  ShellOp.Wnd := 0;
-  ShellOp.Func := FarFoDelete;
-  ShellOp.From := PWideChar(FromList);
-  ShellOp.Dest := nil;
-  ShellOp.Flags := FarFofNoConfirmation or FarFofSilent or FarFofNoErrorUI;
-  FarShFileOperation(ShellOp);
+  FarOpDeleteTree(ADir);
 end;
 
 // 1234567 -> '1 234 567'
@@ -3756,6 +3763,14 @@ begin
   FProcTimer.Interval := 100;
   FProcTimer.OnTimer := ProcTick;
   FProcTimer.Enabled := False;
+  FArcTimer := TTimer.Create(Self);
+  FArcTimer.Interval := 100;
+  FArcTimer.OnTimer := ArcTick;
+  FArcTimer.Enabled := False;
+  FOpTimer := TTimer.Create(Self);
+  FOpTimer.Interval := 10;
+  FOpTimer.OnTimer := OpTick;
+  FOpTimer.Enabled := False;
   FSzThread := nil;
   FArcAddFormat := 0;
   FArcAddLevel := 3;
@@ -3827,6 +3842,21 @@ begin
   FProcTimer.Enabled := False;
   if FCmdProc <> nil then
     ProcFinish(True);
+  FArcTimer.Enabled := False;
+  // Окно уже закрывается: окно хода не перерисовывать
+  if FArcProgress <> nil then
+    FArcProgress.OnChange := nil;
+  if FFtpProgress <> nil then
+    FFtpProgress.OnChange := nil;
+  if FArcProc <> nil then
+    ArcFinish(True);
+  // Операция с файлами не закончена: прервать (недописанный файл удаляется)
+  FOpTimer.Enabled := False;
+  if FOpJob <> nil then
+  begin
+    FOpJob.Cancel;
+    FreeAndNil(FOpJob);
+  end;
   FArcProgress.Free;
   FArcProgress := nil;
   FreeAndNil(FEditor);
@@ -5006,6 +5036,9 @@ begin
         DrawMenu;
       if FFtpConnPanel >= 0 then
         DrawFtpConnecting;
+      // Окно хода - под окнами ошибок и вопросов операции
+      if OpShown then
+        DrawOpProgress;
       if FDlgKind <> fdNone then
         DrawDialog;
       if FPickOpen then
@@ -5107,6 +5140,9 @@ begin
   CaretRestart;
   EditX0 := 0;
   EditW0 := 0;
+  // Окно хода операции без окна вопроса: щелчки ждут конца операции
+  if OpShown and (FDlgKind = fdNone) and (FHelp = nil) then
+    Exit;
   if DocOpen then
     EditBounds(EditX0, EditW0);
   if CanFocus and not Focused then
@@ -5295,7 +5331,8 @@ var
   CursorPos: TPoint;
 begin
   inherited DblClick;
-  if (FHelp <> nil) or (FDlgKind <> fdNone) or (FMenuKind <> fmNone) then
+  if (FHelp <> nil) or (FDlgKind <> fdNone) or (FMenuKind <> fmNone) or
+     OpShown then
     Exit;
   // Окно найденного: двойной щелчок по файлу - Go to
   if FFindOpen then
@@ -5505,6 +5542,12 @@ begin
   // приходит в кодировке Windows; окно uniFAR - Unicode (KeyChar)
   if AMsg.message = WM_CHAR then
   begin
+    // Идёт операция с файлами (окно хода): символы не нужны никому
+    if OpShown and (FDlgKind = fdNone) and (FHelp = nil) then
+    begin
+      Result := True;
+      Exit;
+    end;
     // Справка: символы не нужны никому
     if FHelp <> nil then
     begin
@@ -5649,6 +5692,9 @@ begin
     Result := DlgKey(KeyCode, ShiftDown, CtrlDown, AltDown);
     Invalidate;
   end
+  // Окно хода операции: Esc - прервать, остальные клавиши ждут конца
+  else if OpShown then
+    Result := OpKey(KeyCode, ShiftDown, CtrlDown, AltDown)
   else if FFindOpen then
     Result := FindKey(KeyCode, ShiftDown, CtrlDown, AltDown)
   else if ViewerActive then
@@ -6617,7 +6663,7 @@ begin
       // Вопросы посреди операции: Esc - кнопка Cancel (план отменяется,
       // временная папка распаковки удаляется)
       if (FDlgKind in [fdOverwrite, fdOverRename, fdDelFolder,
-         fdDelReadOnly]) and
+         fdDelReadOnly, fdOpError, fdOpAbort]) and
          (ButtonCount > 0) then
         DlgActivate(ButtonCount - 1)
       else
@@ -6753,6 +6799,24 @@ begin
       EditSave(FEditSaveName, feAnsi, True)
     else
       FEditQuitAfterSave := False;
+    Exit;
+  end;
+  // Ошибка посреди операции: Retry / Skip / Skip all / Cancel
+  if FDlgKind = fdOpError then
+  begin
+    DlgClose;
+    OpAnswer(AButton);
+    Exit;
+  end;
+  // Esc посреди операции: прервать? Yes - прервать, No - дальше
+  if FDlgKind = fdOpAbort then
+  begin
+    DlgClose;
+    if (AButton = 0) and (FOpJob <> nil) then
+    begin
+      FOpJob.Cancel;
+      OpFinish;
+    end;
     Exit;
   end;
   // F8: непустая папка / файл только для чтения
@@ -7341,46 +7405,6 @@ begin
     ['Delete', 'Cancel']);
 end;
 
-function TFarView.RunShellOp(AFunc: UINT; const AFrom, ATo: WideString;
-  AFlags: Word; var AAborted: Boolean): Boolean;
-var
-  ShellOp: TFarShFileOp;
-  ResultCode: Integer;
-begin
-  FillChar(ShellOp, SizeOf(ShellOp), 0);
-  ShellOp.Wnd := GetParentFormHandle;
-  ShellOp.Func := AFunc;
-  ShellOp.From := PWideChar(AFrom);
-  if ATo <> '' then
-    ShellOp.Dest := PWideChar(ATo)
-  else
-    ShellOp.Dest := nil;
-  ShellOp.Flags := AFlags;
-  FBusy := True;
-  try
-    ResultCode := FarShFileOperation(ShellOp);
-  finally
-    FBusy := False;
-  end;
-  AAborted := ShellOp.AnyAborted;
-  Result := ResultCode = 0;
-  if not Result and not AAborted then
-    Status(FarProduct + ': операция не выполнена (код ' +
-      IntToStr(ResultCode) + ')');
-end;
-
-// Список для pFrom / pTo SHFileOperation: полные пути через #0, в конце
-// ещё #0
-function FarZeroList(const ADir: WideString; const ANames: TFarNames): WideString;
-var
-  NameIndex: Integer;
-begin
-  Result := '';
-  for NameIndex := 0 to High(ANames) do
-    Result := Result + ADir + ANames[NameIndex] + WideChar(#0);
-  Result := Result + WideChar(#0);
-end;
-
 procedure TFarView.DoCopyMove(AMove: Boolean; const ATarget: WideString);
 var
   Source: TFarPanel;
@@ -7447,7 +7471,7 @@ begin
   end;
 
   // План: файл -> файл; файлы, что уже есть, - вопросы (окно Warning, как
-  // в FAR), потом одна операция SHFileOperation (CopyRun)
+  // в FAR), потом одна операция FarFileOp (CopyRun)
   FCopySteps := nil;
   FCopyDirs := nil;
   FCopyMove := AMove;
@@ -7525,6 +7549,403 @@ begin
   FWatchDirty[1] := False;
   FDlgNames := nil;
   Invalidate;
+end;
+
+// ---------------------------------------------------------------------------
+//  Операции с файлами (FarFileOp): идут порциями по таймеру OpTick, окно
+//  хода рисует DrawOpProgress (поверх панелей, как в FAR), ошибка - окно
+//  Error (Retry, Skip, Skip all, Cancel), Esc - вопрос о прерывании
+// ---------------------------------------------------------------------------
+
+procedure TFarView.OpStart(AJob: TFarFileOp; AUse: TFarOpUse);
+begin
+  FOpJob := AJob;
+  FOpUse := AUse;
+  FOpStartTick := GetTickCount;
+  // Слежение за папками ждёт конца: панели перечитает OpFinish
+  FBusy := True;
+  FOpTimer.Enabled := True;
+  // Первая порция - сразу: короткая операция кончается без окна хода
+  OpTick(nil);
+end;
+
+procedure TFarView.OpTick(Sender: TObject);
+begin
+  if FOpJob = nil then
+  begin
+    FOpTimer.Enabled := False;
+    Exit;
+  end;
+  // Окно ошибки или вопрос о прерывании открыт - работа стоит
+  if FDlgKind in [fdOpError, fdOpAbort] then
+    Exit;
+  case FOpJob.Step(FarOpSliceMs) of
+    osError:
+      OpShowError;
+    osDone:
+      begin
+        OpFinish;
+        Exit;
+      end;
+  end;
+  Invalidate;
+end;
+
+procedure TFarView.OpShowError;
+var
+  Lines: TFarNames;
+  ErrorText: WideString;
+
+  procedure AddLine(const AText: WideString);
+  begin
+    SetLength(Lines, Length(Lines) + 1);
+    Lines[High(Lines)] := AText;
+  end;
+
+begin
+  Lines := nil;
+  AddLine(FOpJob.ErrorTitle);
+  AddLine(FarFitName(FOpJob.ErrorPath, 60));
+  if FOpJob.ErrorDest <> '' then
+  begin
+    AddLine('to');
+    AddLine(FarFitName(FOpJob.ErrorDest, 60));
+  end;
+  ErrorText := FarTrimW(FOpJob.ErrorText);
+  if ErrorText <> '' then
+    AddLine(ErrorText);
+  DlgOpen(fdOpError, 'Error', Lines, True, True, False, '',
+    ['Retry', 'Skip', 'Skip all', 'Cancel']);
+end;
+
+// Ответ в окне Error: 0 - Retry, 1 - Skip, 2 - Skip all, остальное - Cancel
+procedure TFarView.OpAnswer(AButton: Integer);
+begin
+  if FOpJob = nil then
+    Exit;
+  case AButton of
+    0: FOpJob.Answer(oaRetry);
+    1: FOpJob.Answer(oaSkip);
+    2: FOpJob.Answer(oaSkipAll);
+  else
+    FOpJob.Answer(oaCancel);
+  end;
+  if FOpJob.State = osDone then
+    OpFinish
+  else
+    Invalidate;
+end;
+
+procedure TFarView.OpFinish;
+var
+  Job: TFarFileOp;
+begin
+  Job := FOpJob;
+  FOpJob := nil;
+  FOpTimer.Enabled := False;
+  FBusy := False;
+  if Job = nil then
+    Exit;
+  try
+    case FOpUse of
+      ouCopy:
+        CopyFinish(Job);
+      ouDelete:
+        DelFinish(Job);
+    end;
+  finally
+    Job.Free;
+  end;
+  Invalidate;
+end;
+
+// Окно хода на экране: операция с файлами, распаковка / упаковка, FTP
+function TFarView.OpShown: Boolean;
+begin
+  Result := (FOpJob <> nil) or
+    ((FArcProgress <> nil) and FArcProgress.Active) or
+    ((FFtpProgress <> nil) and FFtpProgress.Active);
+end;
+
+// Клавиши при окне хода: Esc (и Ctrl+Break) - прервать, остальные - ничего
+function TFarView.OpKey(AKey: Word; AShift, ACtrl, AAlt: Boolean): Boolean;
+begin
+  Result := True;
+  if not ((AKey = VK_ESCAPE) or (AKey = VK_CANCEL)) then
+    Exit;
+  if FOpJob <> nil then
+    // Как в FAR: сначала вопрос (Esc в нём - No, работа идёт дальше)
+    DlgOpen(fdOpAbort, OpTitle, ['Operation has been interrupted',
+      'Do you really want to cancel it?'], True, True, False, '',
+      ['Yes', 'No'])
+  else if (FArcProgress <> nil) and FArcProgress.Active then
+    FArcProgress.Cancel
+  else if (FFtpProgress <> nil) and FFtpProgress.Active then
+    FFtpProgress.Cancel;
+  Invalidate;
+end;
+
+function TFarView.OpTitle: WideString;
+begin
+  Result := '';
+  if FOpJob = nil then
+    Exit;
+  case FOpJob.Kind of
+    okCopy:
+      Result := FarDlgTitleCopy;
+    okMove:
+      if (FOpUse = ouCopy) and FCopyArc then
+        Result := 'Extract'
+      else
+        Result := 'Move';
+  else
+    Result := 'Delete';
+  end;
+end;
+
+procedure TFarView.ProgressChanged(Sender: TObject);
+begin
+  Invalidate;
+end;
+
+// '00:01:05'
+function FarOpTime(AMs: Int64): WideString;
+var
+  Seconds: Int64;
+begin
+  Seconds := AMs div 1000;
+  Result := WideString(Format('%.2d:%.2d:%.2d', [Integer(Seconds div 3600),
+    Integer(Seconds div 60 mod 60), Integer(Seconds mod 60)]));
+end;
+
+// Скорость: '850 B/s', '12.4 MB/s'
+function FarOpSpeed(ABytesPerSec: Int64): WideString;
+begin
+  if ABytesPerSec < 1024 then
+    Result := WideString(IntToStr(ABytesPerSec) + ' B/s')
+  else if ABytesPerSec < 1024 * 1024 then
+    Result := WideString(Format('%.1f KB/s', [ABytesPerSec / 1024]))
+  else if ABytesPerSec < Int64(1024) * 1024 * 1024 then
+    Result := WideString(Format('%.1f MB/s', [ABytesPerSec / (1024 * 1024)]))
+  else
+    Result := WideString(Format('%.1f GB/s',
+      [ABytesPerSec / (1024.0 * 1024 * 1024)]));
+end;
+
+function FarOpPercent(ADone, ATotal: Int64): Integer;
+begin
+  if ATotal <= 0 then
+    Result := 0
+  else if ADone >= ATotal then
+    Result := 100
+  else
+    Result := Integer(ADone * 100 div ATotal);
+end;
+
+// Рамка окна хода (цвета диалога), AInnerRows строк внутри. Возвращает
+// место: левый край и ширину окна, начало и ширину строк, первую строку
+procedure TFarView.DrawOpBox(AInnerRows: Integer; const ATitle: WideString;
+  var ABoxLeft, ABoxW, AInnerLeft, AInnerW, AFirstRow: Integer);
+var
+  BoxH, BoxTop, Row: Integer;
+begin
+  ABoxW := 72;
+  if ABoxW > FCols - 2 then
+    ABoxW := FCols - 2;
+  BoxH := AInnerRows + 4;
+  ABoxLeft := (FCols - ABoxW) div 2;
+  BoxTop := (PanelHeight - BoxH) div 2;
+  if BoxTop < 0 then
+    BoxTop := 0;
+  AInnerLeft := ABoxLeft + 5;
+  AInnerW := ABoxW - 10;
+  AFirstRow := BoxTop + 2;
+  for Row := BoxTop to BoxTop + BoxH - 1 do
+    FillCells(ABoxLeft, Row, ABoxW, FPal[fpDlgBack]);
+  DrawBox(ABoxLeft + 2, BoxTop + 1, ABoxLeft + ABoxW - 3, BoxTop + BoxH - 2,
+    FPal[fpDlgText]);
+  PutCentered(ABoxLeft, BoxTop + 1, ABoxW, ' ' + ATitle + ' ',
+    FPal[fpDlgText], FPal[fpDlgBack]);
+end;
+
+// Одинарная линия поперёк окна, в середине - текст (' Total: 1 234 ')
+procedure TFarView.DrawOpSep(ABoxLeft, ABoxW, ARow: Integer;
+  const AText: WideString);
+var
+  SepY: Integer;
+begin
+  SepY := ARow * FCellH + FCellH div 2;
+  with FBuffer.Canvas do
+  begin
+    Pen.Style := psSolid;
+    Pen.Width := 1;
+    Pen.Color := FPal[fpDlgText];
+    MoveTo((ABoxLeft + 2) * FCellW + FCellW div 2 + 1, SepY);
+    LineTo((ABoxLeft + ABoxW - 3) * FCellW + FCellW div 2, SepY);
+  end;
+  if AText <> '' then
+    PutCentered(ABoxLeft, ARow, ABoxW, ' ' + AText + ' ', FPal[fpDlgText],
+      FPal[fpDlgBack]);
+end;
+
+// Полоса хода: сделанное - цветом текста, остальное - полутоном (как
+// сплошные и штрихованные клетки в FAR); справа - проценты
+procedure TFarView.DrawOpBar(ACol, ARow, AWidth, APercent: Integer);
+var
+  BarLeft, BarRight, BarTop, BarBottom, DoneRight: Integer;
+  Fore, Back, Shade: TColor;
+begin
+  if AWidth < 6 then
+    Exit;
+  if APercent < 0 then
+    APercent := 0;
+  if APercent > 100 then
+    APercent := 100;
+  Fore := ColorToRGB(FPal[fpDlgText]);
+  Back := ColorToRGB(FPal[fpDlgBack]);
+  // Полутон - между цветом текста и фона
+  Shade := RGB((GetRValue(Fore) + GetRValue(Back) * 2) div 3,
+    (GetGValue(Fore) + GetGValue(Back) * 2) div 3,
+    (GetBValue(Fore) + GetBValue(Back) * 2) div 3);
+  BarLeft := ACol * FCellW;
+  BarRight := (ACol + AWidth - 5) * FCellW;
+  BarTop := ARow * FCellH + FCellH div 5;
+  BarBottom := (ARow + 1) * FCellH - FCellH div 5;
+  DoneRight := BarLeft + (BarRight - BarLeft) * APercent div 100;
+  with FBuffer.Canvas do
+  begin
+    Brush.Style := bsSolid;
+    Brush.Color := Shade;
+    FillRect(Rect(BarLeft, BarTop, BarRight, BarBottom));
+    if DoneRight > BarLeft then
+    begin
+      Brush.Color := Fore;
+      FillRect(Rect(BarLeft, BarTop, DoneRight, BarBottom));
+    end;
+  end;
+  PutText(ACol + AWidth - 4, ARow, 4, WideString(Format('%3d%%', [APercent])),
+    FPal[fpDlgText], FPal[fpDlgBack]);
+end;
+
+procedure TFarView.DrawOpProgress;
+begin
+  if FOpJob <> nil then
+  begin
+    // Короткая операция - без окна (не мелькает)
+    if GetTickCount - FOpStartTick >= FarOpShowMs then
+      DrawFileOpProgress;
+  end
+  else if (FArcProgress <> nil) and FArcProgress.Active then
+    DrawSimpleProgress(FArcProgress)
+  else if (FFtpProgress <> nil) and FFtpProgress.Active then
+    DrawSimpleProgress(FFtpProgress);
+end;
+
+// Окно хода копирования / переноса / удаления, как в FAR:
+//   Copying the file / имя / to / куда / полоса файла
+//   --- Total: байт --- / Files processed: N of M / общая полоса
+//   --- / Time, Remaining, скорость
+procedure TFarView.DrawFileOpProgress;
+var
+  BoxLeft, BoxW, InnerLeft, InnerW, Row, RunMs: Integer;
+  Fore, Back: TColor;
+  IsCopy: Boolean;
+  Verb, TimeLine: WideString;
+  Speed, RemainMs: Int64;
+begin
+  Fore := FPal[fpDlgText];
+  Back := FPal[fpDlgBack];
+  IsCopy := FOpJob.Kind in [okCopy, okMove];
+  if IsCopy then
+    DrawOpBox(10, OpTitle, BoxLeft, BoxW, InnerLeft, InnerW, Row)
+  else
+    DrawOpBox(6, OpTitle, BoxLeft, BoxW, InnerLeft, InnerW, Row);
+  if InnerW < 20 then
+    Exit;
+  case FOpJob.Action of
+    oaScanning: Verb := 'Scanning the folder';
+    oaCopying: Verb := 'Copying the file';
+    oaMoving: Verb := 'Moving the file';
+    oaDeleting: Verb := 'Deleting the file';
+    oaRecycling: Verb := 'Moving to the Recycle Bin';
+  else
+    Verb := '';
+  end;
+  PutText(InnerLeft, Row, InnerW, Verb, Fore, Back);
+  PutText(InnerLeft, Row + 1, InnerW, FarFitName(FOpJob.CurSource, InnerW),
+    Fore, Back);
+  RunMs := FOpJob.RunMs;
+  if IsCopy then
+  begin
+    if FOpJob.Action <> oaScanning then
+    begin
+      PutText(InnerLeft, Row + 2, InnerW, 'to', Fore, Back);
+      PutText(InnerLeft, Row + 3, InnerW, FarFitName(FOpJob.CurDest, InnerW),
+        Fore, Back);
+      DrawOpBar(InnerLeft, Row + 4, InnerW, FarOpPercent(FOpJob.FileDone,
+        FOpJob.FileSize));
+    end;
+    DrawOpSep(BoxLeft, BoxW, Row + 5, 'Total: ' +
+      WideString(FarGroupDigits(FOpJob.TotalBytes)));
+    PutText(InnerLeft, Row + 6, InnerW, WideString('Files processed: ' +
+      IntToStr(FOpJob.FilesDone) + ' of ' + IntToStr(FOpJob.TotalFiles)),
+      Fore, Back);
+    if FOpJob.TotalBytes > 0 then
+      DrawOpBar(InnerLeft, Row + 7, InnerW, FarOpPercent(FOpJob.BytesDone,
+        FOpJob.TotalBytes))
+    else
+      DrawOpBar(InnerLeft, Row + 7, InnerW, FarOpPercent(FOpJob.FilesDone,
+        FOpJob.TotalFiles));
+    DrawOpSep(BoxLeft, BoxW, Row + 8, '');
+    // Время, оставшееся время (по байтам) и скорость
+    TimeLine := 'Time: ' + FarOpTime(RunMs);
+    if (RunMs > 0) and (FOpJob.BytesDone > 0) then
+    begin
+      Speed := FOpJob.BytesDone * 1000 div RunMs;
+      if FOpJob.TotalBytes > FOpJob.BytesDone then
+      begin
+        RemainMs := Int64(RunMs) * (FOpJob.TotalBytes - FOpJob.BytesDone) div
+          FOpJob.BytesDone;
+        TimeLine := TimeLine + '   Remaining: ' + FarOpTime(RemainMs);
+      end;
+      TimeLine := TimeLine + '   ' + FarOpSpeed(Speed);
+    end;
+    PutText(InnerLeft, Row + 9, InnerW, TimeLine, Fore, Back);
+  end
+  else
+  begin
+    DrawOpBar(InnerLeft, Row + 2, InnerW, FarOpPercent(FOpJob.FilesDone,
+      FOpJob.TotalFiles));
+    DrawOpSep(BoxLeft, BoxW, Row + 3, '');
+    PutText(InnerLeft, Row + 4, InnerW, WideString('Files processed: ' +
+      IntToStr(FOpJob.FilesDone) + ' of ' + IntToStr(FOpJob.TotalFiles)),
+      Fore, Back);
+    PutText(InnerLeft, Row + 5, InnerW, 'Time: ' + FarOpTime(RunMs), Fore,
+      Back);
+  end;
+end;
+
+// Окно хода распаковки / упаковки (7z.exe) и FTP: заголовок, две строки,
+// полоса с процентами
+procedure TFarView.DrawSimpleProgress(AProgress: TFarProgress);
+var
+  BoxLeft, BoxW, InnerLeft, InnerW, Row: Integer;
+begin
+  DrawOpBox(5, AProgress.Title, BoxLeft, BoxW, InnerLeft, InnerW, Row);
+  if InnerW < 20 then
+    Exit;
+  PutText(InnerLeft, Row, InnerW, FarFitName(AProgress.Line1, InnerW),
+    FPal[fpDlgText], FPal[fpDlgBack]);
+  PutText(InnerLeft, Row + 1, InnerW, FarFitName(AProgress.Line2, InnerW),
+    FPal[fpDlgText], FPal[fpDlgBack]);
+  DrawOpBar(InnerLeft, Row + 2, InnerW, AProgress.Percent);
+  DrawOpSep(BoxLeft, BoxW, Row + 3, '');
+  if AProgress.Cancelled then
+    PutCentered(InnerLeft, Row + 4, InnerW, 'Cancelling...', FPal[fpDlgText],
+      FPal[fpDlgBack])
+  else
+    PutCentered(InnerLeft, Row + 4, InnerW, 'Esc - cancel', FPal[fpDlgText],
+      FPal[fpDlgBack]);
 end;
 
 // ---------------------------------------------------------------------------
@@ -9179,7 +9600,7 @@ var
   BytesDone, BytesTotal: Int64;
   CurName: WideString;
 begin
-  // Операция с файлами: ход в окно Windows, «Отмена» там - прервать
+  // Операция с файлами: ход в своё окно хода, Esc там - прервать
   if FFtpJob <> nil then
   begin
     if FFtpJob.Finished then
@@ -9440,6 +9861,7 @@ begin
   if Title <> '' then
   begin
     FFtpProgress := TFarProgress.Create;
+    FFtpProgress.OnChange := ProgressChanged;
     if not FFtpProgress.Start(GetParentFormHandle, Title,
        FarFtpHostUrl(Panel.FFtpHost)) then
       FreeAndNil(FFtpProgress);
@@ -12663,6 +13085,11 @@ begin
           ProcFinish(True);
           OutLine('^C');
           Invalidate;
+        end
+        else if FArcProc <> nil then  // или 7z.exe (список архива)
+        begin
+          ArcFinish(True);
+          Invalidate;
         end;
     else
       Result := False;
@@ -12883,8 +13310,9 @@ begin
 end;
 
 // Процесс без окна консоли: stdout и stderr - в трубу, ввода нет (конец
-// файла). ACapture - вывод в буфер FProcRaw (7z.exe), иначе - в окно
-// вывода (OEM). Вывод читает ProcTick, конец - ProcFinish
+// файла). ACapture - 7z.exe: процесс FArcProc, вывод в буфер FProcRaw
+// (читает ArcTick, конец - ArcFinish); иначе - команда FCmdProc, вывод в
+// окно вывода (OEM; читает ProcTick, конец - ProcFinish)
 function TFarView.StartProcess(const ACommandLine, AWorkDir: WideString;
   ACapture: Boolean): Boolean;
 var
@@ -12913,11 +13341,19 @@ begin
     Exit;
   end;
   Proc.CloseInput;
-  FCmdProc := Proc;
-  FProcCapture := ACapture;
-  FProcRaw := '';
-  FProcTail := '';
-  FProcTimer.Enabled := True;
+  if ACapture then
+  begin
+    // 7z.exe - свой процесс и свой таймер (ArcTick)
+    FArcProc := Proc;
+    FProcRaw := '';
+    FArcTimer.Enabled := True;
+  end
+  else
+  begin
+    FCmdProc := Proc;
+    FProcTail := '';
+    FProcTimer.Enabled := True;
+  end;
   Result := True;
 end;
 
@@ -12938,71 +13374,50 @@ begin
     Exit;
   end;
   Changed := False;
-  // В буфер (7z.exe) - читаем всё, что есть: список архива бывает большим.
   // В окно вывода - не больше 128 КБ за раз: окно не замирает
-  if FProcCapture then
-    MaxBytes := 32 * 1024 * 1024
-  else
-    MaxBytes := 128 * 1024;
+  MaxBytes := 128 * 1024;
   Chunk := '';
   ReadCount := FCmdProc.Read(Chunk, MaxBytes);
   // -1 - программа закрыла свой конец канала и всё прочитано
   Closed := ReadCount < 0;
   if ReadCount > 0 then
   begin
-    if FProcCapture then
-    begin
-      FProcRaw := FProcRaw + Chunk;
-      if FArcAction in [aaAdd, aaExtract, aaOpenFile] then
-        ArcAddProgress;
-    end
-    else
-    begin
 {$IFDEF UNIX}
-      // UTF-8: неполный символ в конце - до следующего куска
-      Chunk := FProcTail + Chunk;
-      FProcTail := '';
-      TailPos := Length(Chunk);
-      while (TailPos > 0) and (Length(Chunk) - TailPos < 4) and
-            (Ord(Chunk[TailPos]) and $C0 = $80) do
-        Dec(TailPos);
-      if (TailPos > 0) and (Ord(Chunk[TailPos]) >= $C0) then
+    // UTF-8: неполный символ в конце - до следующего куска
+    Chunk := FProcTail + Chunk;
+    FProcTail := '';
+    TailPos := Length(Chunk);
+    while (TailPos > 0) and (Length(Chunk) - TailPos < 4) and
+          (Ord(Chunk[TailPos]) and $C0 = $80) do
+      Dec(TailPos);
+    if (TailPos > 0) and (Ord(Chunk[TailPos]) >= $C0) then
+    begin
+      if ((Ord(Chunk[TailPos]) >= $F0) and (Length(Chunk) - TailPos < 3)) or
+         ((Ord(Chunk[TailPos]) >= $E0) and (Length(Chunk) - TailPos < 2)) or
+         (Length(Chunk) - TailPos < 1) then
       begin
-        if ((Ord(Chunk[TailPos]) >= $F0) and (Length(Chunk) - TailPos < 3)) or
-           ((Ord(Chunk[TailPos]) >= $E0) and (Length(Chunk) - TailPos < 2)) or
-           (Length(Chunk) - TailPos < 1) then
-        begin
-          FProcTail := Copy(Chunk, TailPos, MaxInt);
-          SetLength(Chunk, TailPos - 1);
-        end;
-      end;
-      ReadCount := Length(Chunk);
-      SetLength(WideBuffer, ReadCount + 1);
-      WideLen := 0;
-      if ReadCount > 0 then
-        WideLen := FarMultiToWide(CP_UTF8, 0, PAnsiChar(Chunk), ReadCount,
-          @WideBuffer[0], ReadCount);
-{$ELSE}
-      SetLength(WideBuffer, ReadCount + 1);
-      WideLen := FarMultiToWide(FarCpOem, 0, PAnsiChar(Chunk), ReadCount,
-        @WideBuffer[0], ReadCount);
-{$ENDIF}
-      if WideLen > 0 then
-      begin
-        SetLength(Text, WideLen);
-        Move(WideBuffer[0], Text[1], WideLen * SizeOf(WideChar));
-        OutAppend(Text);
-        Changed := True;
+        FProcTail := Copy(Chunk, TailPos, MaxInt);
+        SetLength(Chunk, TailPos - 1);
       end;
     end;
-  end;
-  // «Отмена» в окне хода распаковки / упаковки - прервать 7z.exe
-  if (FArcProgress <> nil) and FArcProgress.Active and
-     FArcProgress.Cancelled then
-  begin
-    ProcFinish(True);
-    Invalidate;
-    Exit;
+    ReadCount := Length(Chunk);
+    SetLength(WideBuffer, ReadCount + 1);
+    WideLen := 0;
+    if ReadCount > 0 then
+      WideLen := FarMultiToWide(CP_UTF8, 0, PAnsiChar(Chunk), ReadCount,
+        @WideBuffer[0], ReadCount);
+{$ELSE}
+    SetLength(WideBuffer, ReadCount + 1);
+    WideLen := FarMultiToWide(FarCpOem, 0, PAnsiChar(Chunk), ReadCount,
+      @WideBuffer[0], ReadCount);
+{$ENDIF}
+    if WideLen > 0 then
+    begin
+      SetLength(Text, WideLen);
+      Move(WideBuffer[0], Text[1], WideLen * SizeOf(WideChar));
+      OutAppend(Text);
+      Changed := True;
+    end;
   end;
   // Программа вышла и канал пуст - конец
   if (Closed or (ReadCount = 0)) and FCmdProc.WaitFor(0) and
@@ -13015,19 +13430,53 @@ begin
     Invalidate;
 end;
 
+// Вывод 7z.exe: всё, что есть в трубе, - в буфер FProcRaw (список архива
+// бывает большим), ход - в окно хода; 7z.exe закончил и труба пуста -
+// ArcFinish
+procedure TFarView.ArcTick(Sender: TObject);
+var
+  Chunk: string;
+  ReadCount: Integer;
+  Closed: Boolean;
+begin
+  if FArcProc = nil then
+  begin
+    FArcTimer.Enabled := False;
+    Exit;
+  end;
+  Chunk := '';
+  ReadCount := FArcProc.Read(Chunk, 32 * 1024 * 1024);
+  // -1 - программа закрыла свой конец канала и всё прочитано
+  Closed := ReadCount < 0;
+  if ReadCount > 0 then
+  begin
+    FProcRaw := FProcRaw + Chunk;
+    if FArcAction in [aaAdd, aaExtract, aaOpenFile] then
+      ArcAddProgress;
+  end;
+  // Esc в окне хода распаковки / упаковки - прервать 7z.exe
+  if (FArcProgress <> nil) and FArcProgress.Active and
+     FArcProgress.Cancelled then
+  begin
+    ArcFinish(True);
+    Invalidate;
+    Exit;
+  end;
+  if (Closed or (ReadCount = 0)) and FArcProc.WaitFor(0) and
+     (FArcProc.Available = 0) then
+  begin
+    ArcFinish(False);
+    Invalidate;
+  end;
+end;
+
 // Конец команды (AKill - прервать): закрыть процесс и трубу; ненулевой
 // код выхода - в строку состояния
 procedure TFarView.ProcFinish(AKill: Boolean);
 var
   ProcExitCode: DWORD;
-  WasCapture: Boolean;
 begin
   FProcTimer.Enabled := False;
-  // Окно хода - закрыть до переноса файлов на место (у него своё окно)
-  if FArcProgress <> nil then
-    FArcProgress.Stop;
-  ProcExitCode := 0;
-  WasCapture := FProcCapture;
   if FCmdProc <> nil then
   begin
     if AKill then
@@ -13035,15 +13484,33 @@ begin
     else if FCmdProc.WaitFor(0) and (FCmdProc.ExitCode > 0) then
     begin
       ProcExitCode := DWORD(FCmdProc.ExitCode);
-      if not WasCapture then
-        Status(FarProduct + ': команда завершилась с кодом ' +
-          IntToStr(ProcExitCode));
+      Status(FarProduct + ': команда завершилась с кодом ' +
+        IntToStr(ProcExitCode));
     end;
     FreeAndNil(FCmdProc);
   end;
-  FProcCapture := False;
   FOutOpen := False;
-  // 7z.exe: что дальше - по работе с архивом
+end;
+
+// Конец 7z.exe (AKill - прервать): закрыть процесс, дальше - по работе с
+// архивом (ArcDone)
+procedure TFarView.ArcFinish(AKill: Boolean);
+var
+  ProcExitCode: DWORD;
+begin
+  FArcTimer.Enabled := False;
+  // Окно хода - закрыть до переноса файлов на место (у того своё окно)
+  if FArcProgress <> nil then
+    FArcProgress.Stop;
+  ProcExitCode := 0;
+  if FArcProc <> nil then
+  begin
+    if AKill then
+      FArcProc.Terminate(1)
+    else if FArcProc.WaitFor(0) and (FArcProc.ExitCode > 0) then
+      ProcExitCode := DWORD(FArcProc.ExitCode);
+    FreeAndNil(FArcProc);
+  end;
   if FArcAction <> aaNone then
   begin
     if AKill then
@@ -13428,9 +13895,11 @@ end;
 procedure TFarView.OpenArchive(APanelIndex: Integer; const AFile,
   ATitle: WideString; ANested: Boolean; const APassword: WideString);
 begin
-  if FCmdProc <> nil then
+  // 7z.exe уже работает (другой архив) - подождать. Команда командной
+  // строки (FCmdProc) не мешает: у 7z.exe свой процесс
+  if FArcProc <> nil then
   begin
-    Status(FarProduct + ': выполняется команда - архив откроется после неё');
+    Status(FarProduct + ': идёт работа с архивом - подождите');
     Exit;
   end;
   FArcAction := aaList;
@@ -13559,8 +14028,8 @@ begin
     ArcProgressStart;
 end;
 
-// Окно хода Windows для распаковки / упаковки: оболочка покажет его, если
-// работа затянется; «Отмена» в нём - как Ctrl+Break (ProcTick)
+// Окно хода распаковки / упаковки (своё, DrawOpProgress); Esc в нём - как
+// Ctrl+Break (ArcTick)
 procedure TFarView.ArcProgressStart;
 var
   ParentWnd: HWND;
@@ -13580,6 +14049,7 @@ begin
     Line1 := 'Из архива ' + FArcJobFile;
   end;
   FArcAddPercent := -1;
+  FArcProgress.OnChange := ProgressChanged;
   FArcProgress.Start(ParentWnd, Title, Line1);
 end;
 
@@ -14091,9 +14561,9 @@ begin
     Invalidate;
     Exit;
   end;
-  if FCmdProc <> nil then
+  if FArcProc <> nil then
   begin
-    Status(FarProduct + ': выполняется команда - подождите');
+    Status(FarProduct + ': идёт работа с архивом - подождите');
     Exit;
   end;
   // Файл из архива - во временную папку %TEMP%\unIDE_far\<метка>\
@@ -14149,9 +14619,9 @@ begin
   Target := FarTrimW(ATarget);
   if (Target = '') or (Length(FDlgNames) = 0) or not Panel.IsArchive then
     Exit;
-  if FCmdProc <> nil then
+  if FArcProc <> nil then
   begin
-    Status(FarProduct + ': выполняется команда - подождите');
+    Status(FarProduct + ': идёт работа с архивом - подождите');
     Exit;
   end;
   Target := FarWithSlash(FarFullPath(FPanels[1 - FActive].Path, Target));
@@ -15381,9 +15851,9 @@ begin
     FocusRow(0, 'это имя папки');
     Exit;
   end;
-  if FCmdProc <> nil then
+  if FArcProc <> nil then
   begin
-    FocusRow(0, 'выполняется команда - подождите');
+    FocusRow(0, 'идёт работа с архивом - подождите');
     Exit;
   end;
   TempLen := FarGetTempPath(MAX_PATH + 1, TempBuffer);
@@ -20386,75 +20856,54 @@ begin
   CopyAskNext;
 end;
 
-// Выполнить план: SHFileOperation по списку файл -> файл (замена без
-// вопросов Windows - ответы уже получены), затем Append своим кодом;
-// перенос - разобранные папки, которые опустели, удаляются
+// Выполнить план: своя операция (FarFileOp) по списку файл -> файл (замена
+// без вопросов - ответы уже получены), Append - в той же операции; перенос -
+// разобранные папки, которые опустели, удаляются. Идёт по таймеру с окном
+// хода, конец - CopyFinish
 procedure TFarView.CopyRun;
 var
+  Job: TFarFileOp;
+  StepIndex, NameIndex: Integer;
+begin
+  FCopySkipCount := 0;
+  FCopyWorkCount := 0;
+  if FCopyMove then
+    Job := TFarFileOp.Create(okMove)
+  else
+    Job := TFarFileOp.Create(okCopy);
+  for StepIndex := 0 to High(FCopySteps) do
+    case FCopySteps[StepIndex].Action of
+      caCopy, caAppend:
+        begin
+          Job.AddItem(FCopySteps[StepIndex].Source, FCopySteps[StepIndex].Dest,
+            FCopySteps[StepIndex].Action = caAppend);
+          Inc(FCopyWorkCount);
+        end;
+      caSkip:
+        Inc(FCopySkipCount);
+    end;
+  // Перенос: разобранные папки - с конца (сначала вложенные); не пустая
+  // (там пропущенные файлы) остаётся
+  if FCopyMove then
+    for NameIndex := High(FCopyDirs) downto 0 do
+      Job.AddRemoveDir(FCopyDirs[NameIndex]);
+  OpStart(Job, ouCopy);
+end;
+
+// Операция F5 / F6 (или перенос распакованного) закончена или прервана
+procedure TFarView.CopyFinish(AJob: TFarFileOp);
+var
   Source: TFarPanel;
-  FromList, ToList, ErrorText, FirstError, DestDir: WideString;
-  StepIndex, NameIndex, ItemIndex, ShellCount, SkipCount, ErrorCount: Integer;
-  PanelIndex, ArcCount: Integer;
-  Func: UINT;
-  Done, Aborted, WasArc, ArcClean: Boolean;
+  DestDir: WideString;
+  NameIndex, ItemIndex, PanelIndex, ArcCount, SkipCount: Integer;
+  WasArc, ArcClean, Aborted: Boolean;
 begin
   Source := ActivePanel;
   WasArc := FCopyArc;
   ArcCount := FCopyArcCount;
   ArcClean := FCopyArcClean;
-  FromList := '';
-  ToList := '';
-  ShellCount := 0;
-  SkipCount := 0;
-  ErrorCount := 0;
-  FirstError := '';
-  for StepIndex := 0 to High(FCopySteps) do
-    case FCopySteps[StepIndex].Action of
-      caCopy:
-        begin
-          FromList := FromList + FCopySteps[StepIndex].Source + WideChar(#0);
-          ToList := ToList + FCopySteps[StepIndex].Dest + WideChar(#0);
-          Inc(ShellCount);
-        end;
-      caSkip:
-        Inc(SkipCount);
-    end;
-  Done := True;
-  Aborted := False;
-  if ShellCount > 0 then
-  begin
-    if FCopyMove then
-      Func := FarFoMove
-    else
-      Func := FarFoCopy;
-    // Папки назначения для файлов из разобранных папок уже есть;
-    // FOF_MULTIDESTFILES - у каждого файла своё имя назначения
-    Done := RunShellOp(Func, FromList + WideChar(#0), ToList + WideChar(#0),
-      FarFofMultiDestFiles or FarFofNoConfirmation or FarFofNoConfirmMkDir or
-      FarFofAllowUndo, Aborted);
-  end;
-  // Append: после основной операции (её могли прервать - тогда не дописываем)
-  if not Aborted then
-    for StepIndex := 0 to High(FCopySteps) do
-      if FCopySteps[StepIndex].Action = caAppend then
-      begin
-        ErrorText := FarCopyAppendFile(FCopySteps[StepIndex].Source,
-          FCopySteps[StepIndex].Dest);
-        if (ErrorText = '') and FCopyMove and
-           not FarDeleteFile(PWideChar(FCopySteps[StepIndex].Source)) then
-          ErrorText := SysErrorMessage(GetLastError);
-        if ErrorText <> '' then
-        begin
-          Inc(ErrorCount);
-          if FirstError = '' then
-            FirstError := FCopySteps[StepIndex].Source + ': ' + ErrorText;
-        end;
-      end;
-  // Перенос: разобранные папки - с конца (сначала вложенные); не пустая
-  // (там пропущенные файлы) остаётся
-  if FCopyMove and not Aborted then
-    for NameIndex := High(FCopyDirs) downto 0 do
-      RemoveDirectoryW(PWideChar(FCopyDirs[NameIndex]));
+  Aborted := AJob.Cancelled;
+  SkipCount := FCopySkipCount + AJob.Skipped;
   if FCopyArc then
   begin
     // Распаковка: временная папка - удалить, папку назначения - перечитать
@@ -20474,7 +20923,7 @@ begin
   else
   begin
     // Обработанные - без выделения (так в FAR)
-    if Done and not Aborted then
+    if not Aborted and (AJob.Skipped = 0) then
       for NameIndex := 0 to High(FDlgNames) do
       begin
         ItemIndex := Source.IndexOfName(FDlgNames[NameIndex]);
@@ -20485,18 +20934,17 @@ begin
     FCopyDirs := nil;
     AfterOperation(FCopyFocus);
   end;
-  if ErrorCount > 0 then
-    Status(FarProduct + ': не дописано файлов: ' + IntToStr(ErrorCount) +
-      ' (' + FirstError + ')')
+  if Aborted then
+    Status(FarProduct + ': операция прервана')
   else if FCopyMismatch > 0 then
     Status(FarProduct + ': пропущено: ' + IntToStr(SkipCount) +
       ', из них файл на месте папки или папка на месте файла: ' +
       IntToStr(FCopyMismatch))
-  else if (SkipCount > 0) and (ShellCount = 0) then
+  else if (SkipCount > 0) and (FCopyWorkCount = 0) then
     Status(FarProduct + ': все файлы пропущены, ничего не сделано')
   else if SkipCount > 0 then
     Status(FarProduct + ': пропущено файлов: ' + IntToStr(SkipCount))
-  else if WasArc and Done and not Aborted and ArcClean then
+  else if WasArc and ArcClean then
     Status(FarProduct + ': распаковано: ' + IntToStr(ArcCount));
 end;
 
@@ -20514,7 +20962,7 @@ end;
 //  F8 / Shift+Del: после окна Delete - вопросы, как в FAR: непустая папка
 //  (Delete folder: Delete, All, Skip, Cancel) и файл только для чтения
 //  (Warning: Delete, All, Skip, Skip all, Cancel). Потом одна операция
-//  SHFileOperation без вопросов Windows (DelRun)
+//  FarFileOp со своим окном хода (DelRun)
 // ---------------------------------------------------------------------------
 
 // Папка не пуста (есть что-то кроме '.' и '..')
@@ -20628,33 +21076,32 @@ end;
 
 procedure TFarView.DelRun;
 var
-  Flags: Word;
-  Aborted: Boolean;
-  KeepNames: TFarNames;
-  NameIndex, SkipCount: Integer;
+  Job: TFarFileOp;
+  NameIndex: Integer;
 begin
-  KeepNames := nil;
-  SkipCount := 0;
+  FDelSkipCount := 0;
+  if FDlgPermanent then
+    Job := TFarFileOp.Create(okDelete)
+  else
+    Job := TFarFileOp.Create(okRecycle);
   for NameIndex := 0 to High(FDlgNames) do
     if (NameIndex <= High(FDelKeep)) and not FDelKeep[NameIndex] then
-      Inc(SkipCount)
+      Inc(FDelSkipCount)
     else
-    begin
-      SetLength(KeepNames, Length(KeepNames) + 1);
-      KeepNames[High(KeepNames)] := FDlgNames[NameIndex];
-    end;
+      Job.AddDelete(ActivePanel.Path + FDlgNames[NameIndex]);
   FDelKeep := nil;
-  if Length(KeepNames) > 0 then
-  begin
-    // Вопросы уже были - свои; Windows не спрашивает ещё раз
-    Flags := FarFofNoConfirmation;
-    if not FDlgPermanent then
-      Flags := Flags or FarFofAllowUndo;
-    RunShellOp(FarFoDelete, FarZeroList(ActivePanel.Path, KeepNames), '',
-      Flags, Aborted);
-  end;
+  OpStart(Job, ouDelete);
+end;
+
+procedure TFarView.DelFinish(AJob: TFarFileOp);
+var
+  SkipCount: Integer;
+begin
+  SkipCount := FDelSkipCount + AJob.Skipped;
   AfterOperation('');
-  if SkipCount > 0 then
+  if AJob.Cancelled then
+    Status(FarProduct + ': удаление прервано')
+  else if SkipCount > 0 then
     Status(FarProduct + ': пропущено при удалении: ' + IntToStr(SkipCount));
 end;
 

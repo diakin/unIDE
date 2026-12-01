@@ -102,6 +102,7 @@ uses
   FarVolumes in 'FarVolumes.pas',
   FarFtp in 'FarFtp.pas',
   FarProgress in 'FarProgress.pas',
+  FarFileOp in 'FarFileOp.pas',
   SchemeLine in 'SchemeLine.pas',
   SchemeFiles in 'SchemeFiles.pas',
   SchemeData in 'SchemeData.pas',
