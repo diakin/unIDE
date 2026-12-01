@@ -145,12 +145,18 @@ type
     FFilesDone: Integer;
     FFilesTotal: Integer;
     FCurName: WideString;
+    // Текущий файл для окна хода: откуда, куда, размер, сколько передано
+    FCurSource: WideString;
+    FCurTarget: WideString;
+    FCurSize: Int64;
+    FCurDone: Int64;
     FErrorText: string;
     FFinished: Integer;
     FCancelled: Integer;
     function GetFinished: Boolean;
     function GetCancelled: Boolean;
     procedure SetCur(const AName: WideString);
+    procedure SetCurFile(const ASource, ATarget: WideString; ASize: Int64);
     procedure AddDone(ABytes: Int64);
     function Fail(const AWhat: string): Boolean;
     function EnsureConnected: Boolean;
@@ -176,6 +182,9 @@ type
     // Ход: байты (всего - 0, пока план не готов), файлы, имя текущего
     procedure Progress(var ADone, ATotal: Int64; var AFiles,
       AFilesTotal: Integer; var AName: WideString);
+    // Текущий файл (окно хода как в FAR): откуда, куда, размер, передано
+    procedure CurFile(var ASource, ATarget: WideString; var ASize,
+      ADone: Int64);
     property Conn: TFarFtpConn read FConn;
     property Kind: TFarFtpJobKind read FKind;
     property ErrorText: string read FErrorText;
@@ -1195,6 +1204,35 @@ begin
   end;
 end;
 
+procedure TFarFtpJob.CurFile(var ASource, ATarget: WideString; var ASize,
+  ADone: Int64);
+begin
+  EnterCriticalSection(FLock);
+  try
+    ASource := FCurSource;
+    ATarget := FCurTarget;
+    ASize := FCurSize;
+    ADone := FCurDone;
+  finally
+    LeaveCriticalSection(FLock);
+  end;
+end;
+
+procedure TFarFtpJob.SetCurFile(const ASource, ATarget: WideString;
+  ASize: Int64);
+begin
+  EnterCriticalSection(FLock);
+  try
+    FCurName := ASource;
+    FCurSource := ASource;
+    FCurTarget := ATarget;
+    FCurSize := ASize;
+    FCurDone := 0;
+  finally
+    LeaveCriticalSection(FLock);
+  end;
+end;
+
 procedure TFarFtpJob.SetCur(const AName: WideString);
 begin
   EnterCriticalSection(FLock);
@@ -1210,6 +1248,7 @@ begin
   EnterCriticalSection(FLock);
   try
     Inc(FBytesDone, ABytes);
+    Inc(FCurDone, ABytes);
   finally
     LeaveCriticalSection(FLock);
   end;
@@ -1415,7 +1454,7 @@ var
   Ok: Boolean;
 begin
   Result := False;
-  SetCur(AStep.Local);
+  SetCurFile(FarFtpDecode(AStep.Remote), AStep.Local, AStep.Size);
   RemoteHandle := FtpOpenFile(FConn.FConnect, PAnsiChar(AStep.Remote),
     GENERIC_READ, FtpTransferBinary or FtpFlagReload, 0);
   if RemoteHandle = nil then
@@ -1480,7 +1519,7 @@ var
   Ok: Boolean;
 begin
   Result := False;
-  SetCur(AStep.Local);
+  SetCurFile(AStep.Local, FarFtpDecode(AStep.Remote), AStep.Size);
   LocalHandle := FtpLocalCreate(PWideChar(AStep.Local), GENERIC_READ,
     FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING, 0, 0);
   if LocalHandle = INVALID_HANDLE_VALUE then

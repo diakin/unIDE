@@ -921,6 +921,7 @@ type
     FFtpJobFocusRaw: string;       // курсор панели FTP после - на это имя
     FFtpJobMove: Boolean;
     FFtpProgress: TFarProgress;
+    FFtpStartTick: Cardinal;      // начало операции FTP (время, скорость)
     // ... и ждущая ответа в окне (F5, F6, F7, F8, «файлы уже есть»)
     FFtpOpKind: TFarFtpJobKind;
     FFtpOpItems: TFarFtpJobItems;
@@ -1341,6 +1342,7 @@ type
     procedure DrawOpBar(ACol, ARow, AWidth, APercent: Integer);
     procedure DrawFileOpProgress;
     procedure DrawSimpleProgress(AProgress: TFarProgress);
+    procedure DrawFtpProgress;
     procedure AfterOperation(const AFocusName: WideString);
     procedure WatchTick(Sender: TObject);
     procedure CaretTick(Sender: TObject);
@@ -6816,6 +6818,12 @@ begin
     begin
       FOpJob.Cancel;
       OpFinish;
+    end
+    else if (AButton = 0) and (FFtpProgress <> nil) and
+            FFtpProgress.Active then
+    begin
+      FFtpProgress.Cancel;
+      Status(FarProduct + ': FTP - прерываю...');
     end;
     Exit;
   end;
@@ -7681,7 +7689,10 @@ begin
   else if (FArcProgress <> nil) and FArcProgress.Active then
     FArcProgress.Cancel
   else if (FFtpProgress <> nil) and FFtpProgress.Active then
-    FFtpProgress.Cancel;
+    // Передача FTP: тоже с вопросом - случайный Esc её не обрывает
+    DlgOpen(fdOpAbort, FFtpProgress.Title, ['Operation has been interrupted',
+      'Do you really want to cancel it?'], True, True, False, '',
+      ['Yes', 'No']);
   Invalidate;
 end;
 
@@ -7838,7 +7849,12 @@ begin
   else if (FArcProgress <> nil) and FArcProgress.Active then
     DrawSimpleProgress(FArcProgress)
   else if (FFtpProgress <> nil) and FFtpProgress.Active then
-    DrawSimpleProgress(FFtpProgress);
+  begin
+    if FFtpJob <> nil then
+      DrawFtpProgress
+    else
+      DrawSimpleProgress(FFtpProgress);
+  end;
 end;
 
 // Окно хода копирования / переноса / удаления, как в FAR:
@@ -7946,6 +7962,61 @@ begin
   else
     PutCentered(InnerLeft, Row + 4, InnerW, 'Esc - cancel', FPal[fpDlgText],
       FPal[fpDlgBack]);
+end;
+
+// Окно хода FTP, как Upload / Download в FAR: откуда и куда, Current -
+// текущий файл (байт из скольких, полоса), Total - всего байт и файлов
+// (полоса), время, оставшееся время, скорость
+procedure TFarView.DrawFtpProgress;
+var
+  BoxLeft, BoxW, InnerLeft, InnerW, Row, FilesDone, FilesTotal: Integer;
+  Fore, Back: TColor;
+  BytesDone, BytesTotal, CurSize, CurDone, Speed, RemainMs, RunMs: Int64;
+  CurName, CurSource, CurTarget, TimeLine: WideString;
+begin
+  Fore := FPal[fpDlgText];
+  Back := FPal[fpDlgBack];
+  FFtpJob.Progress(BytesDone, BytesTotal, FilesDone, FilesTotal, CurName);
+  FFtpJob.CurFile(CurSource, CurTarget, CurSize, CurDone);
+  if CurSource = '' then
+    CurSource := CurName;
+  DrawOpBox(9, FFtpProgress.Title, BoxLeft, BoxW, InnerLeft, InnerW, Row);
+  if InnerW < 20 then
+    Exit;
+  if CurSource = '' then
+    PutText(InnerLeft, Row, InnerW, FarFitName(FFtpProgress.Line1, InnerW),
+      Fore, Back)
+  else
+    PutText(InnerLeft, Row, InnerW, FarFitName(CurSource, InnerW), Fore, Back);
+  PutText(InnerLeft, Row + 1, InnerW, FarFitName(CurTarget, InnerW), Fore,
+    Back);
+  DrawOpSep(BoxLeft, BoxW, Row + 2, WideString('Current: ' +
+    FarGroupDigits(CurDone) + ' of ' + FarGroupDigits(CurSize)));
+  DrawOpBar(InnerLeft, Row + 3, InnerW, FarOpPercent(CurDone, CurSize));
+  DrawOpSep(BoxLeft, BoxW, Row + 4, WideString('Total: ' +
+    FarGroupDigits(BytesDone) + ' of ' + FarGroupDigits(BytesTotal)));
+  PutText(InnerLeft, Row + 5, InnerW, WideString('Files processed: ' +
+    IntToStr(FilesDone) + ' of ' + IntToStr(FilesTotal)), Fore, Back);
+  if BytesTotal > 0 then
+    DrawOpBar(InnerLeft, Row + 6, InnerW, FarOpPercent(BytesDone, BytesTotal))
+  else
+    DrawOpBar(InnerLeft, Row + 6, InnerW, FarOpPercent(FilesDone, FilesTotal));
+  DrawOpSep(BoxLeft, BoxW, Row + 7, '');
+  RunMs := GetTickCount - FFtpStartTick;
+  TimeLine := 'Time: ' + FarOpTime(RunMs);
+  if (RunMs > 0) and (BytesDone > 0) then
+  begin
+    Speed := BytesDone * 1000 div RunMs;
+    if BytesTotal > BytesDone then
+    begin
+      RemainMs := RunMs * (BytesTotal - BytesDone) div BytesDone;
+      TimeLine := TimeLine + '   Remaining: ' + FarOpTime(RemainMs);
+    end;
+    TimeLine := TimeLine + '   ' + FarOpSpeed(Speed);
+  end;
+  if FFtpProgress.Cancelled then
+    TimeLine := 'Cancelling...';
+  PutText(InnerLeft, Row + 8, InnerW, TimeLine, Fore, Back);
 end;
 
 // ---------------------------------------------------------------------------
@@ -9613,6 +9684,8 @@ begin
       FFtpProgress.SetLine2(CurName);
       if FFtpProgress.Cancelled then
         FFtpJob.Cancel;
+      // Время и скорость в окне хода меняются и без новых байт
+      Invalidate;
     end;
   end;
   for PanelIndex := 0 to 1 do
@@ -9850,16 +9923,17 @@ begin
     ALocalDir, AItems, ANewName, AMove);
   case AKind of
     fjDownload:
-      Title := 'Скачивание с FTP';
+      Title := 'Download';
     fjUpload:
-      Title := 'Закачивание на FTP';
+      Title := 'Upload';
     fjDelete:
-      Title := 'Удаление на FTP';
+      Title := 'Delete';
   else
     Title := '';
   end;
   if Title <> '' then
   begin
+    FFtpStartTick := GetTickCount;
     FFtpProgress := TFarProgress.Create;
     FFtpProgress.OnChange := ProgressChanged;
     if not FFtpProgress.Start(GetParentFormHandle, Title,
