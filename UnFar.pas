@@ -208,6 +208,9 @@ unit UnFar;
 //      вместо окна Windows (FarProgress). 7z.exe - свой процесс, отдельно
 //      от командной строки: архив открывается, пока работает запущенная
 //      из командной строки программа.
+//    - b.83: Home / End при непустой командной строке - каретка в начало /
+//      конец строки; строка пуста - по-прежнему курсор панели на первый /
+//      последний файл.
 //  Остальные клавиши FAR пока сообщают в строке состояния, что не сделаны
 //  (F2, F12 - заглушки по плану).
 //
@@ -244,7 +247,7 @@ uses
   SchemeData, FarFileOp{$IFDEF FPC}, uRegExpr{$ENDIF};
 
 const
-  FarBuild = 'b.82';
+  FarBuild = 'b.83';
   // После копирования полного пути копипаста не работает столько мс (по
   // умолчанию; задаётся в F9 - Options - Panel settings), предел - 60 с
   FarPathCopyPauseDefault = 3000;
@@ -13040,8 +13043,8 @@ end;
 
 // Клавиши командной строки. True - клавиша её (AHandled - забрать ли
 // нажатие: False - пусть придёт символом WM_CHAR); False - не её, дальше
-// панелям. Пока строка не пуста, Enter, Esc, Backspace и Del - её: Del
-// не удаляет файлы
+// панелям. Пока строка не пуста, Enter, Esc, Backspace, Del, Home и End -
+// её: Del не удаляет файлы, Home / End двигают каретку, а не курсор панели
 function TFarView.CmdKey(AKey: Word; AShift, ACtrl, AAlt: Boolean;
   var AHandled: Boolean): Boolean;
 var
@@ -13200,6 +13203,17 @@ begin
       begin
         if FCmdPos < Length(FCmdText) then
           Delete(FCmdText, FCmdPos + 1, 1);
+        Invalidate;
+      end
+      else
+        Result := False;
+    VK_HOME, VK_END:                  // каретка в начало / конец строки;
+      if (FCmdText <> '') and not AShift then  // пуста - панелям
+      begin
+        if AKey = VK_HOME then
+          FCmdPos := 0
+        else
+          FCmdPos := Length(FCmdText);
         Invalidate;
       end
       else
