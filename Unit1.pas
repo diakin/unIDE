@@ -74,6 +74,7 @@ uses
   MingwTool,      // свой MinGW-w64 GCC (tools\mingw): сборка скетча под ПК
   DevTools,       // меню Instruments: MinGW 32-bit, GCC, Clang, Python
   MakeProj,       // проект C / C++ со сборкой make (Makefile)
+  GoProj,         // проект Go: go build, свой Go 1.20.14 (tools\go)
   ArdSimHost,     // вкладка Emulator: скетч, собранный ArdSim, в правой панели
   ArdWinMap,      // карта окон скетча: switch (WinState), меню, переходы
   ArdWinMapView,  // окно карты окон (Arduino - Window Map)
@@ -4319,6 +4320,15 @@ type
                          var ABinDirs: string): string;
     function  CompileMake: Boolean;
     procedure MakeRunProgram;
+    // Проект Go (GoProj): go build, Run, свой Go в меню Instruments
+    function  GoSettingsOf(const APrj: string;
+                           var ASettings: TGoSettings): Boolean;
+    function  GoCheckExe(const AExe: string): Boolean;
+    function  GoToolOf(const ASettings: TGoSettings): string;
+    function  GoEnsure(AAsk: Boolean): string;
+    procedure GoFindInstallClick(Sender: TObject);
+    function  CompileGo: Boolean;
+    procedure GoRunProgram;
     function  LazCompilerOptions(const ALpi: string): string;
     function  LazTargetLpi: string;
     function  LazFolder(const ADir: string): Boolean;
@@ -5251,7 +5261,8 @@ const
   bkCMakeNinja = 4;  // ReactOS / LiberNT: configure.cmd + ninja (RosProj)
   bkLazarus = 5;     // lazbuild <проект>.lpi (CompileLazarus)
   bkMake = 6;        // C / C++: make по Makefile (MakeProj, CompileMake)
-  bkLast = bkMake;   // последний сборщик (номер пункта cmbBuildKind)
+  bkGo = 7;          // Go: go build (GoProj, CompileGo)
+  bkLast = bkGo;     // последний сборщик (номер пункта cmbBuildKind)
   // FreeBASIC: вид результата (cmbFbKind, FbBuildOf)
   fbOutGui = 0;       // -s gui
   fbOutConsole = 1;   // -s console
@@ -13932,6 +13943,7 @@ var
   DirChanged, OptionsChanged, CanRenameDpr, RenameDpr, DprRenamed: Boolean;
   RosCfg: TRosSettings;
   MakeCfg: TMakeSettings;
+  GoCfg: TGoSettings;
   RenamedDpr, OldDprPath: string;
   StoredTarget, ShownTarget, TargetNote: string;
   TargetChanged, TargetEdited: Boolean;
@@ -14025,6 +14037,9 @@ begin
     // Проект C / C++: папка make, Makefile, цель, запуск
     if MakeProjectType(OldType) and MakeSettingsOf(OldName, MakeCfg) then
       Dlg.SetMakeSettings(MakeCfg);
+    // Проект Go: папка пакета, exe, ключи, go.exe, запуск
+    if GoProjectType(OldType) and GoSettingsOf(OldName, GoCfg) then
+      Dlg.SetGoSettings(GoCfg);
 
     // Цель сборки явно; у проекта Delphi с .dpr на диске по ней же
     // открывается вкладка Project options и флажок переименования
@@ -14119,6 +14134,17 @@ begin
       Prj := TProjectIni.Create(SettingsFileName, OldName);
       try
         MakeSaveSettings(Prj, MakeCfg);
+      finally
+        Prj.Free;
+      end;
+    end;
+    // Настройки Go - туда же
+    if GoProjectType(NewType) then
+    begin
+      Dlg.GetGoSettings(GoCfg);
+      Prj := TProjectIni.Create(SettingsFileName, OldName);
+      try
+        GoSaveSettings(Prj, GoCfg);
       finally
         Prj.Free;
       end;
@@ -14558,6 +14584,8 @@ var
   RosCfg: TRosSettings; // настройки проекта ReactOS из окна
   MakeCfg: TMakeSettings; // настройки проекта C / C++ (make) из окна
   MakeFromDlg: Boolean;
+  GoCfg: TGoSettings;     // настройки проекта Go из окна
+  GoFromDlg: Boolean;
   PresetDir: string;    // папка клона (Clone Repository), '' - нет
   FbIconPath: string;   // значок exe проекта FreeBASIC из окна, '' - нет
   // Новый проект RapidQ: вид заготовки (FNewRqKind этого вызова, потом -
@@ -14746,6 +14774,9 @@ begin
     MakeFromDlg := Dlg.IsMakeType;
     if MakeFromDlg then
       Dlg.GetMakeSettings(MakeCfg);
+    GoFromDlg := Dlg.IsGoType;
+    if GoFromDlg then
+      Dlg.GetGoSettings(GoCfg);
     FbIconPath := Dlg.FbIcon;
 
     if (Nm = '') or (Dir = '') then
@@ -15143,7 +15174,8 @@ begin
         SL.Clear;
         SL.Add('module ' + LowerCase(Nm));
         SL.Add('');
-        SL.Add('go 1.21');
+        // Go 1.20 - последний для Windows 7; новее строка go не нужна
+        SL.Add('go ' + GoModVersion);
         SL.SaveToFile(Dir + 'go.mod');
 
         SL.Clear;
@@ -15307,6 +15339,9 @@ begin
       // Makefile при сборке)
       if MakeFromDlg and MakeProjectType(Tp) then
         MakeSaveSettings(Prj, MakeCfg);
+      // Go: настройки из окна (пустые поля - по папке проекта при сборке)
+      if GoFromDlg and GoProjectType(Tp) then
+        GoSaveSettings(Prj, GoCfg);
     finally
       Prj.Free;
     end;
@@ -15817,6 +15852,7 @@ begin
     bkCMakeNinja: Result := 'CMake+Ninja';
     bkLazarus: Result := 'Lazarus';
     bkMake: Result := 'Make';
+    bkGo: Result := 'Go';
   else
     Result := '(не определён)';
   end;
@@ -16149,8 +16185,8 @@ begin
   Result := AList.Count;
 end;
 
-// Тип проекта -> сборщик. Go и прочие, которых здесь не собрать, и пустое
-// имя - bkNone. Проект без типа - RapidQ (ProjectTypeOf).
+// Тип проекта -> сборщик. Rust и прочие, которых здесь не собрать, и
+// пустое имя - bkNone. Проект без типа - RapidQ (ProjectTypeOf).
 function TForm1.ProjectBuildKind(const APrj: string): Integer;
 var
   PrjType: string;
@@ -16173,7 +16209,10 @@ begin
     Result := bkLazarus
   // C / C++: сборка make по Makefile проекта (MakeProj)
   else if MakeProjectType(PrjType) then
-    Result := bkMake;
+    Result := bkMake
+  // Go: go build в папке пакета (GoProj)
+  else if GoProjectType(PrjType) then
+    Result := bkGo;
 end;
 
 // Настройки проекта ReactOS APrj (RosProj). Папка исходников - папка
@@ -16291,6 +16330,16 @@ begin
   begin
     Result := bkMake;
     FBuildReason := 'Makefile';
+  end
+  // Go: .go, go.mod, go.sum
+  else if (Ext = '.go') or (LowerCase(ExtractFileName(FileNm)) = 'go.mod') or
+          (LowerCase(ExtractFileName(FileNm)) = 'go.sum') then
+  begin
+    Result := bkGo;
+    if PrjKind = bkGo then
+      FBuildReason := PrjNote
+    else
+      FBuildReason := 'файл Go';
   end
   // Lazarus: свои расширения; .pas и .inc - в проекте Lazarus или в папке
   // с .lpi без .dpr
@@ -16613,6 +16662,7 @@ var
   Ext, Dir, Folder: string;
   RosCfg: TRosSettings;
   MakeCfg: TMakeSettings;
+  GoCfg: TGoSettings;
 begin
   Result := '';
   if FCurrentFileName = '' then
@@ -16647,6 +16697,15 @@ begin
         Result := MakeFilePath(MakeCfg)
       else if MakeIsMakefileName(FCurrentFileName) then
         Result := FCurrentFileName;
+    // Go: exe, который соберёт go build
+    bkGo:
+      if GoSettingsOf(BuildProject, GoCfg) then
+        Result := GoCfg.Output
+      else if LowerCase(ExtractFileExt(FCurrentFileName)) = '.go' then
+      begin
+        GoSettingsForFile(FCurrentFileName, GoCfg);
+        Result := GoCfg.Output;
+      end;
     // Lazarus: .lpi проекта (или .lpk); без .lpi - программа .lpr/.pp
     bkLazarus:
       begin
@@ -16668,6 +16727,7 @@ var
   Target, Why, Fqbn, BoardName, BoardText, PortText, ManualMark: string;
   RosCfg: TRosSettings;
   MakeCfg: TMakeSettings;
+  GoCfg: TGoSettings;
 begin
   if (cmbBuildKind = nil) or (lblBuildTarget = nil) then
     Exit;
@@ -16720,6 +16780,15 @@ Target := '';
     lblBuildTarget.Hint := Target + #13#10 + 'make ' + MakeArgs(MakeCfg) +
       #13#10 + 'Папка: ' + MakeCfg.MakeDir + #13#10 +
       'Цель, папка и запуск - Project - Properties';
+  end;
+  // Go: exe и команда go build
+  if Kind = bkGo then
+  begin
+    if not GoSettingsOf(BuildProject, GoCfg) then
+      GoSettingsForFile(FCurrentFileName, GoCfg);
+    lblBuildTarget.Hint := Target + #13#10 + 'go ' + GoBuildArgs(GoCfg) +
+      #13#10 + 'Папка: ' + GoCfg.PkgDir + #13#10 +
+      'Папка пакета, exe, ключи и запуск - Project - Properties';
   end;
 
   // Arduino: список плат на USB; у скетча ещё порт в подписи, плата и
@@ -29019,6 +29088,7 @@ begin
   cmbBuildKind.Items.Add('CMake+Ninja');
   cmbBuildKind.Items.Add('Lazarus');
   cmbBuildKind.Items.Add('Make');
+  cmbBuildKind.Items.Add('Go');
   cmbBuildKind.Items.Add('Auto');
   // FreeBASIC: номер пункта - fbOutGui..fbOutDll; 32 и 64 бит
   if cmbFbKind <> nil then
@@ -58744,6 +58814,18 @@ end;
 // - смотрим слово после закрывающей скобки. Error и Fatal красим, Warning и
 // Hint нет: иначе красного станет столько, что он перестанет что-либо
 // значить.
+// Ошибка go build / go vet: "файл.go:строка:столбец: текст" (слова error
+// у go нет; предупреждений go build не выдаёт)
+function GoIsErrorLine(const Str: string): Boolean;
+var
+  ErrFile: string;
+  ErrLine, ErrCol: Integer;
+begin
+  Result := (Pos('.go:', Str) > 0) and
+            ArdParseGccLine(Str, ErrFile, ErrLine, ErrCol) and
+            (LowerCase(ExtractFileExt(ErrFile)) = '.go');
+end;
+
 function TForm1.IsCompilerError(const Str: string): Boolean;
 var
   Txt: string;
@@ -58757,7 +58839,8 @@ begin
   Result := (AnsiCompareText(Copy(Txt, 1, 5), 'Error') = 0) or
             (AnsiCompareText(Copy(Txt, 1, 5), 'Fatal') = 0) or
             ArdIsGccError(Str) or   // gcc: "файл:строка:столбец: error: ..."
-            FbIsErrorLine(Str);     // fbc: "файл(строка) error N: ..."
+            FbIsErrorLine(Str) or   // fbc: "файл(строка) error N: ..."
+            GoIsErrorLine(Str);     // go: "файл.go:строка:столбец: ..."
 end;
 
 // Подозрение на ошибку в самой программе - строка перевода RqToFb уровня
@@ -65095,6 +65178,8 @@ begin
       Result := CompileLazarus;
     bkMake:
       Result := CompileMake;
+    bkGo:
+      Result := CompileGo;
   else
     ShowCompLog;
     if CompLogEdit <> nil then
@@ -65121,9 +65206,7 @@ begin
     begin
       // Проект типа, которого здесь не собрать
       LogComp('Сборка проектов ' + PrjType + ' здесь пока не поддерживается');
-      if CompareText(PrjType, 'Go') = 0 then
-        LogComp('  В папке проекта: go build')
-      else if CompareText(PrjType, 'Rust') = 0 then
+      if CompareText(PrjType, 'Rust') = 0 then
         LogComp('  В папке проекта: cargo build')
       else if CompareText(PrjType, 'Python') = 0 then
         LogComp('  Сборки не требуется: python main.py')
@@ -67028,6 +67111,509 @@ begin
   Proc := TProcRun.Create;
   try
     Proc.CommandLine := Trim('"' + MakeCfg.RunExe + '" ' + MakeCfg.RunArgs);
+    Proc.Dir := RunDir;
+    Proc.Window := pwNormal;
+    if not Proc.Start then
+      LogComp('Не удалось запустить: ' + Proc.ErrorText);
+  finally
+    Proc.Free;
+  end;
+end;
+
+// ---------------------------------------------------------------------------
+//  Сборка Go (проект Go, GoProj): go build -o <exe> <пакет> в папке пакета.
+//  go.exe - из свойств проекта, иначе свой tools\go (Go 1.20.14, последний
+//  для Windows 7), иначе найденный в системе. Переменные сборки задаются
+//  только на время go build: GOTOOLCHAIN=local, CGO_ENABLED, при cgo - bin
+//  64-битного MinGW unIDE в PATH. Вывод go - UTF-8; строки "файл.go:N:M:"
+//  красные (GoIsErrorLine), переход к ошибке - от папки пакета.
+// ---------------------------------------------------------------------------
+
+// Настройки проекта Go APrj (GoProj). Не тот тип или проекта нет - False
+function TForm1.GoSettingsOf(const APrj: string;
+                             var ASettings: TGoSettings): Boolean;
+var
+  Prj: TProjectIni;
+begin
+  Result := False;
+  if (APrj = '') or not ProjectExists(APrj) or
+     (ProjectBuildKind(APrj) <> bkGo) then
+    Exit;
+  Prj := TProjectIni.Create(SettingsFileName, APrj);
+  try
+    GoLoadSettings(Prj, ProjectDir(APrj), ASettings);
+  finally
+    Prj.Free;
+  end;
+  Result := True;
+end;
+
+// Версия go.exe AExe в журнал; True - запускается и подходит этой Windows
+function TForm1.GoCheckExe(const AExe: string): Boolean;
+var
+  Output, VersionLine: string;
+  RunCode, GoMajor, GoMinor: Integer;
+  OsInfo: TSzOsInfo;
+begin
+  Result := False;
+  RunCode := DevRunCapture(AExe, 'version', 20000, Output);
+  VersionLine := DevFirstLine(Output);
+  if RunCode = -2 then
+  begin
+    LogComp('  go version: не ответил за 20 с');
+    Exit;
+  end;
+  if RunCode = -1 then
+  begin
+    LogComp('  go version: не запустился - ' + Output);
+    Exit;
+  end;
+  if RunCode <> 0 then
+  begin
+    LogComp('  go version: код ' + IntToStr(RunCode) + ' - ' + VersionLine);
+    Exit;
+  end;
+  LogComp('  ' + VersionLine);
+  Result := True;
+  {$IFNDEF UNIX}
+  SzGetOsInfo(OsInfo);
+  if GoParseVersion(VersionLine, GoMajor, GoMinor) and
+     not GoVersionFitsOs(GoMajor, GoMinor, OsInfo.Major, OsInfo.Minor) then
+  begin
+    LogComp('  Go ' + IntToStr(GoMajor) + '.' + IntToStr(GoMinor) + ' в ' +
+            OsInfo.Name + ' не поддерживается: последний выпуск для ' +
+            'Windows 7 и 8 - Go 1.20 (' + GoNotesUrl + ')');
+    Result := False;
+  end;
+  {$ELSE}
+  OsInfo.Major := 0;
+  GoMajor := 0;
+  GoMinor := 0;
+  {$ENDIF}
+end;
+
+// go.exe для сборки: из настроек, иначе первый найденный (свой - первым),
+// который подходит этой Windows. Не найден - пусто
+function TForm1.GoToolOf(const ASettings: TGoSettings): string;
+var
+  Found: TStringList;
+  ItemIdx, GoMajor, GoMinor: Integer;
+  Output: string;
+  OsInfo: TSzOsInfo;
+begin
+  Result := ASettings.Tool;
+  if Result <> '' then
+    Exit;
+  {$IFNDEF UNIX}
+  SzGetOsInfo(OsInfo);
+  {$ELSE}
+  OsInfo.Major := 0;
+  OsInfo.Minor := 0;
+  {$ENDIF}
+  Found := TStringList.Create;
+  try
+    GoFindAll(Found);
+    for ItemIdx := 0 to Found.Count - 1 do
+    begin
+      // Своему не нужна проверка версии: он ставится 1.20.14
+      if CompareText(Found[ItemIdx], GoLocalExe) = 0 then
+      begin
+        Result := Found[ItemIdx];
+        Exit;
+      end;
+      if (DevRunCapture(Found[ItemIdx], 'version', 20000, Output) = 0) and
+         (not GoParseVersion(DevFirstLine(Output), GoMajor, GoMinor) or
+          GoVersionFitsOs(GoMajor, GoMinor, OsInfo.Major, OsInfo.Minor)) then
+      begin
+        Result := Found[ItemIdx];
+        Exit;
+      end;
+    end;
+  finally
+    Found.Free;
+  end;
+end;
+
+// go.exe своего Go; нет - (AAsk) вопрос и установка Go GoVersion (и своего
+// 7-Zip). Отказ или не вышло - пусто
+function TForm1.GoEnsure(AAsk: Boolean): string;
+var
+  OsInfo: TSzOsInfo;
+  Target, SevenZip, Note, ErrText: string;
+  Need7Zip: Boolean;
+  Stage7Zip, StageGo: Integer;
+  Plan: TSzPlan;
+begin
+  Result := GoLocalExe;
+  if (Result <> '') or not AAsk then
+    Exit;
+  ShowCompLog;
+  {$IFDEF UNIX}
+  LogComp('Go: на Linux - пакет системы: sudo apt install golang-go, или ' +
+          'архив с ' + GoPage);
+  Exit;
+  {$ENDIF}
+  SzGetOsInfo(OsInfo);
+  if OsInfo.IsArm64 then
+  begin
+    LogComp('Go: для Windows на ARM64 свой Go не ставится - архив ' +
+            'windows-arm64 с ' + GoPage);
+    Exit;
+  end;
+  Target := string(GoChooseTargetDir);
+  if Target = '' then
+  begin
+    LogComp('Go: нет папки для установки - в ' + string(GoAppDir) + ' и ' +
+            string(GoUserDir) + ' не записать');
+    Exit;
+  end;
+  SevenZip := string(SzLocalExe);
+  Need7Zip := SevenZip = '';
+  Note := '';
+  if Need7Zip then
+    Note := #13#10'Сначала будет скачан свой 7-Zip unIDE (около 2 МБ): им ' +
+            'распаковывается архив Go.';
+  if MessageDlg('9840:Go не найден.'#13#10#13#10'Скачать Go ' + GoVersion +
+                ' (около 110 МБ) с dl.google.com и распаковать в ' + Target +
+                '?' + Note + #13#10#13#10'Go 1.20 - последний выпуск, ' +
+                'который работает в Windows 7. В системе ничего не ' +
+                'ставится: ни реестра, ни PATH. SHA-256 архива сверяется.',
+                mtConfirmation, [mbOK, mbCancel], 0) <> mrOk then
+    Exit;
+  CompDlgOpen('Go ' + GoVersion);
+  FCompDlg.Caption := 'Установка Go';
+  Stage7Zip := -1;
+  if Need7Zip then
+    Stage7Zip := FCompDlg.AddStage('7-Zip ' + SzVersion, 5);
+  StageGo := FCompDlg.AddStage('Go ' + GoVersion, 95);
+  BusyBegin('Установка Go');
+  try
+    if Need7Zip then
+    begin
+      SevenZip := RosSetup7Zip(Stage7Zip);
+      if SevenZip = '' then
+        Exit;
+    end;
+    FCompDlg.StartStage(StageGo, 0, 'скачивание');
+    FRosInstallStage := StageGo;
+    Plan := GoPlan(OsInfo.Is64, SevenZip, OsInfo.Name);
+    LogComp('Go: скачивание ' + Plan.Files[0].Url1 + ', затем распаковка в ' +
+            Target);
+    if not SzInstallPlanSync(Target, Plan, RosInstallProgress, ErrText) then
+    begin
+      FCompDlg.EndStage(StageGo, False, ErrText);
+      LogComp('Go: не установлен - ' + ErrText + '. Страница загрузки: ' +
+              GoPage);
+      Exit;
+    end;
+    Result := GoLocalExe;
+    FCompDlg.EndStage(StageGo, Result <> '', 'Go ' + GoVersion);
+    if Result = '' then
+      LogComp('Go: bin\go.exe после установки не найден')
+    else
+    begin
+      LogComp('Go ' + GoVersion + ': ' + Result);
+      GoCheckExe(Result);
+    end;
+  finally
+    BusyEnd('Установка Go', Result <> '');
+    if FCompDlg.AbortRequested then
+      FCompDlg.FinishBuild(False, 'Остановлено')
+    else if Result <> '' then
+      FCompDlg.FinishBuild(True, 'Установлено')
+    else
+      FCompDlg.FinishBuild(False, 'Не установлено, подробности - ' +
+                           'Compilation log');
+  end;
+end;
+
+// Instruments - Find or Install Go: все найденные с версией; подходящего
+// этой Windows нет - установка своего
+procedure TForm1.GoFindInstallClick(Sender: TObject);
+var
+  Found: TStringList;
+  ItemIdx: Integer;
+  AnyFits: Boolean;
+  OwnExe: string;
+begin
+  if FBusyDepth > 0 then
+    Exit;
+  ShowCompLog;
+  AnyFits := False;
+  Found := TStringList.Create;
+  try
+    GoFindAll(Found);
+    for ItemIdx := 0 to Found.Count - 1 do
+    begin
+      LogComp('Go: ' + Found[ItemIdx]);
+      if GoCheckExe(Found[ItemIdx]) then
+        AnyFits := True;
+    end;
+    if Found.Count = 0 then
+      LogComp('Go не найден (свой tools\go, GOROOT, PATH, Program Files\Go, ' +
+              'C:\Go, %USERPROFILE%\sdk\go1.*)')
+    else if Found.Count > 1 then
+      LogComp('Сборка берёт первый подходящий; другой go.exe - Project - ' +
+              'Properties');
+  finally
+    Found.Free;
+  end;
+  if AnyFits then
+    Exit;
+  OwnExe := GoEnsure(True);
+  if OwnExe <> '' then
+    LogComp('Готово: ' + OwnExe);
+end;
+
+// Переменная окружения процесса unIDE (и того, что он запускает); пустое
+// значение - удалить. Прежнее значение - в AOld
+{$IFNDEF UNIX}
+procedure GoSetEnv(const AName, AValue: string; var AOld: string);
+begin
+  AOld := SysUtils.GetEnvironmentVariable(AName);
+  if AValue = '' then
+    Windows.SetEnvironmentVariable(PChar(AName), nil)
+  else
+    Windows.SetEnvironmentVariable(PChar(AName), PChar(AValue));
+end;
+
+procedure GoRestoreEnv(const AName, AOld: string);
+begin
+  if AOld = '' then
+    Windows.SetEnvironmentVariable(PChar(AName), nil)
+  else
+    Windows.SetEnvironmentVariable(PChar(AName), PChar(AOld));
+end;
+{$ENDIF}
+
+function TForm1.CompileGo: Boolean;
+var
+  BuildPrj, GoExe, BuildArgs, StageName: string;
+  {$IFNDEF UNIX}
+  OldPath, OldToolchain, OldCgo, OldCc, MingwBin, MingwGcc: string;
+  {$ENDIF}
+  GoCfg: TGoSettings;
+  Lines: TStringList;
+  LineIdx, ExitCode, StageIdx: Integer;
+  Ext: string;
+begin
+  Result := False;
+  ShowCompLog;
+  if CompLogEdit <> nil then
+    LogClear(CompLogEdit);
+  if ErrLogEdit <> nil then
+    LogClear(ErrLogEdit);
+  LogComp('Сборщик: ' + BuildKindName(bkGo) + ' (' + FBuildReason + ')');
+  BuildPrj := BuildProject;
+  Ext := LowerCase(ExtractFileExt(FCurrentFileName));
+  if GoSettingsOf(BuildPrj, GoCfg) then
+    LogComp('Проект: ' + BuildPrj)
+  else if (Ext = '.go') or
+          (LowerCase(ExtractFileName(FCurrentFileName)) = 'go.mod') then
+  begin
+    // Файл вне проекта Go: модуль с go.mod выше или один этот файл
+    GoSettingsForFile(FCurrentFileName, GoCfg);
+    BuildPrj := ExtractFileName(FCurrentFileName);
+    if LowerCase(ExtractFileName(FCurrentFileName)) = 'go.mod' then
+      GoCfg.Package := '.';
+    LogComp('Проекта Go нет - собирается ' + BuildPrj);
+  end
+  else
+  begin
+    LogComp('Сборка Go: нет открытого проекта Go, и на вкладке не .go');
+    Exit;
+  end;
+  Lines := TStringList.Create;
+  try
+    GoDescribeBuild(GoCfg, Lines);
+    for LineIdx := 0 to Lines.Count - 1 do
+      LogComp(Lines[LineIdx]);
+  finally
+    Lines.Free;
+  end;
+  if Trim(GoCfg.Package) = '' then
+  begin
+    LogComp('Сборка остановлена: в ' + GoCfg.PkgDir + ' нет ни go.mod, ни ' +
+    '.go файлов. Папка пакета - Project - Properties');
+    Exit;
+  end;
+
+  GoExe := GoToolOf(GoCfg);
+  {$IFNDEF UNIX}
+  if GoExe = '' then
+  begin
+    LogComp('Go, который работает в этой Windows, не найден (свой tools\go, ' +
+    'GOROOT, PATH, Program Files\Go, C:\Go)');
+    GoExe := GoEnsure(True);
+  end;
+  {$ENDIF}
+  if (GoExe = '') or not FileExists(GoExe) then
+  begin
+    LogComp('Сборка остановлена: go не найден' + {$IFDEF UNIX}
+    ' - sudo apt install golang-go'{$ELSE} ' - меню Instruments - Find or ' +
+    'Install Go ' + GoVersion{$ENDIF});
+    Exit;
+  end;
+  LogComp('go:           ' + GoExe);
+  if not GoCheckExe(GoExe) then
+    LogComp('Внимание: этот go.exe может не запуститься - сборка всё равно ' +
+    'пробуется');
+
+  {$IFNDEF UNIX}
+  MingwBin := '';
+  MingwGcc := '';
+  if GoCfg.Cgo then
+  begin
+    if MingwLocalGpp <> '' then
+    begin
+      MingwBin := ExcludeTrailingPathDelimiter(ExtractFilePath(
+        string(MingwLocalGpp)));
+      if FileExists(MingwBin + '\gcc.exe') then
+        MingwGcc := MingwBin + '\gcc.exe';
+    end;
+    if MingwGcc <> '' then
+      LogComp('cgo, gcc:     ' + MingwGcc)
+    else
+      LogComp('cgo: свой 64-битный MinGW (tools\mingw) не найден - gcc ' +
+      'берётся из PATH. Установка - Instruments - Install MinGW-w64 GCC ' +
+      MingwVersion);
+  end;
+  {$ENDIF}
+  LogComp('');
+
+  BuildArgs := GoBuildArgs(GoCfg);
+  FLastBuildDir := GoCfg.PkgDir;
+  FLastUnitPath := '';
+  StageName := 'go build';
+  CompDlgOpen(BuildPrj + '   ' + StageName);
+  FCompDlg.Caption := 'Сборка Go';
+  StageIdx := FCompDlg.AddStage(StageName, 100);
+  FCompDlgOwned := True;
+  {$IFNDEF UNIX}
+  OldPath := SysUtils.GetEnvironmentVariable('PATH');
+  GoSetEnv('GOTOOLCHAIN', 'local', OldToolchain);
+  if GoCfg.Cgo then
+    GoSetEnv('CGO_ENABLED', '1', OldCgo)
+  else
+    GoSetEnv('CGO_ENABLED', '0', OldCgo);
+  OldCc := SysUtils.GetEnvironmentVariable('CC');
+  if MingwGcc <> '' then
+  begin
+    GoSetEnv('CC', MingwGcc, OldCc);
+    Windows.SetEnvironmentVariable(PChar('PATH'), PChar(MingwBin + ';' +
+                                   OldPath));
+  end;
+  {$ENDIF}
+  BusyBegin('Сборка ' + BuildPrj);
+  try
+    LogComp('--- go ' + BuildArgs + '   (папка ' + GoCfg.PkgDir + ')');
+    FCompDlg.StartStage(StageIdx, 0, '');
+    // go пишет в UTF-8: не OEM
+    FCompNoOem := True;
+    FCompUtf8 := True;
+    try
+      ExitCode := RunCompiler(GoExe, BuildArgs, GoCfg.PkgDir);
+    finally
+      FCompNoOem := False;
+      FCompUtf8 := False;
+    end;
+    if FCompDlg.AbortRequested then
+      Exit;
+    FCompDlg.EndStage(StageIdx, ExitCode = 0,
+                      'код завершения ' + IntToStr(ExitCode));
+    if ExitCode <> 0 then
+    begin
+      LogComp('go build: код завершения ' + IntToStr(ExitCode) + ' - ' +
+      'ошибки выше и в Error log. Двойной щелчок по строке с ошибкой ' +
+      'открывает файл на нужной строке');
+      if (ErrLogEdit <> nil) and (ErrLogEdit.LogCount > 0) then
+        ShowErrLog;
+      Exit;
+    end;
+    Result := FileExists(GoCfg.Output);
+    if Result then
+      LogComp('Готово: ' + GoCfg.Output)
+    else
+      LogComp('go build завершился без ошибок, но ' + GoCfg.Output +
+              ' нет (пакет не main?)');
+  finally
+    {$IFNDEF UNIX}
+    Windows.SetEnvironmentVariable(PChar('PATH'), PChar(OldPath));
+    GoRestoreEnv('GOTOOLCHAIN', OldToolchain);
+    GoRestoreEnv('CGO_ENABLED', OldCgo);
+    GoRestoreEnv('CC', OldCc);
+    {$ENDIF}
+    FCompDlgOwned := False;
+    if Result then
+      BusyEnd('Сборка: готово', True)
+    else
+      BusyEnd('Сборка: не собрано', False);
+    if FCompDlg.AbortRequested then
+      FCompDlg.FinishBuild(False, 'Остановлено')
+    else if Result then
+      FCompDlg.FinishBuild(True, 'Готово')
+    else
+      FCompDlg.FinishBuild(False, 'Не собрано, подробности - Compilation log');
+  end;
+end;
+
+// Run проекта Go: exe сборки с параметрами из свойств проекта. Консольная
+// программа - в окне, которое после её конца ждёт клавишу (текст - в лог)
+procedure TForm1.GoRunProgram;
+var
+  GoCfg: TGoSettings;
+  Proc: TProcRun;
+  RunDir, Ext, ErrText: string;
+  ProcHandle: THandle;
+  Con: TRunConsole;
+begin
+  ShowCompLog;
+  Ext := LowerCase(ExtractFileExt(FCurrentFileName));
+  if not GoSettingsOf(BuildProject, GoCfg) then
+  begin
+    if (Ext = '.go') or
+       (LowerCase(ExtractFileName(FCurrentFileName)) = 'go.mod') then
+      GoSettingsForFile(FCurrentFileName, GoCfg)
+    else
+    begin
+      LogComp('Запуск: нет открытого проекта Go и на вкладке не .go');
+      Exit;
+    end;
+  end;
+  if not FileExists(GoCfg.Output) then
+  begin
+    LogComp('Запуск: нет ' + GoCfg.Output + ' - сначала Compile');
+    Exit;
+  end;
+  RunDir := GoRunDir(GoCfg);
+  LogComp('Запуск: ' + Trim(GoCfg.Output + ' ' + GoCfg.RunArgs) +
+          '   (папка ' + RunDir + ')');
+  {$IFNDEF UNIX}
+  if ExeIsConsole(GoCfg.Output) then
+  begin
+    if not RunConsoleStart(GoCfg.Output, RunDir, ProcHandle, Con, ErrText,
+                           GoCfg.RunArgs) then
+    begin
+      LogComp('Запуск не удался: ' + GoCfg.Output + ' (' + ErrText + ')');
+      Exit;
+    end;
+    if FRunCons = nil then
+      FRunCons := TList.Create;
+    FRunCons.Add(Con);
+    RunAdd(ExpandFileName(GoCfg.Output), ProcHandle);
+    FRunExeTick := 0;
+    LogComp('--- Запуск: ' + GoCfg.Output + ' (консоль: после конца ' +
+            'программы окно ждёт клавишу, его текст - сюда)');
+    Exit;
+  end;
+  {$ELSE}
+  ProcHandle := 0;
+  Con := nil;
+  ErrText := '';
+  {$ENDIF}
+  Proc := TProcRun.Create;
+  try
+    Proc.CommandLine := Trim('"' + GoCfg.Output + '" ' + GoCfg.RunArgs);
     Proc.Dir := RunDir;
     Proc.Window := pwNormal;
     if not Proc.Start then
@@ -73485,6 +74071,11 @@ begin
       btnCompileRun.Hint := 'Собрать make по Makefile проекта (mingw32-make ' +
       '32-битного MinGW) и запустить программу из свойств проекта ' +
       '(Project - Properties: цель make, программа, параметры, папка)';
+    bkGo:
+      btnCompileRun.Hint := 'Собрать Go (go build -o <exe> в папке пакета) ' +
+      'и запустить exe с параметрами из свойств проекта. go.exe - свой ' +
+      'tools\go (Go ' + GoVersion + ', меню Instruments) или найденный в ' +
+      'системе';
     bkNone:
     begin
       PrjName := BuildProject;
@@ -73500,9 +74091,6 @@ begin
         btnCompileRun.Hint := 'Проект AutoHotkey: сборка exe - компилятор ' +
         'Ahk2Exe (здесь пока не подключена), запуск - AutoHotkey.exe ' +
         '<скрипт>.ahk'
-      else if CompareText(PrjType, 'Go') = 0 then
-        btnCompileRun.Hint := 'Проект Go: сборка здесь пока не подключена ' +
-        '(go build)'
       else if CompareText(PrjType, 'Rust') = 0 then
         btnCompileRun.Hint := 'Проект Rust: сборка здесь пока не подключена ' +
         '(cargo build)'
@@ -73670,7 +74258,7 @@ begin
   // Проект ReactOS: палитра не нужна - сразу вкладка Git. В остальных
   // случаях вкладку выбирает пользователь (Components | Git на рамке
   // палитры); по умолчанию - Git (AppIdle)
-  if (Kind = bkCMakeNinja) or (Kind = bkMake) then
+  if (Kind = bkCMakeNinja) or (Kind = bkMake) or (Kind = bkGo) then
     GitShowBar(True);
   Dbg('Режим среды: ' + BuildKindName(Kind) + ' (' + FBuildReason + ')',
       clGray);
@@ -76640,6 +77228,12 @@ begin
   if Kind = bkMake then
   begin
     MakeRunProgram;
+    Exit;
+  end;
+  // Go: exe сборки, параметры - из свойств проекта
+  if Kind = bkGo then
+  begin
+    GoRunProgram;
     Exit;
   end;
   if (Kind <> bkDelphi) and (Kind <> bkRapidQ) and (Kind <> bkFreeBasic) and
@@ -81371,6 +81965,12 @@ begin
   NewItem('pip install ' + PyWalkerPackages, 'Пакеты для генераторов ' +
     'данных Walker (walker\tools): numpy, scipy, Pillow - в первый ' +
     'найденный Python (свой unIDE - первым)', PyWalkerPackagesClick);
+  NewItem('-', '', nil);
+  NewItem('Find or Install Go ' + GoVersion + ' (tools\go)...', 'Найти Go ' +
+    '(свой tools\go, GOROOT, PATH, Program Files\Go, C:\Go) и проверить ' +
+    'go version; подходящего нет - скачать Go ' + GoVersion + ' (последний ' +
+    'для Windows 7, около 110 МБ) в tools\go. В реестр и PATH ничего не ' +
+    'пишется', GoFindInstallClick);
 end;
 
 // Программа AExe с параметрами AArgs: первая строка ответа - в журнал

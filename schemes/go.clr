@@ -2,7 +2,7 @@
 break,case,chan,const,continue,default,defer,else,fallthrough,for,func,go,goto,if,import,interface,map,package,range,return,select,struct,switch,type,var
 • Keywords1@Dark $00FFBFBF $001A1A1A
 • Keywords2 clTeal $00F9F9F9
-any,bool,byte,complex64,complex128,error,float32,float64,int,int8,int16,int32,int64,rune,string,uint,uint8,uint16,uint32,uint64,uintptr,append,cap,close,complex,copy,delete,imag,len,make,new,panic,print,println,real,recover,nil,true,false,iota,fmt,errors,strings,strconv
+any,comparable,bool,byte,complex64,complex128,error,float32,float64,int,int8,int16,int32,int64,rune,string,uint,uint8,uint16,uint32,uint64,uintptr,append,cap,close,complex,copy,delete,imag,len,make,new,panic,print,println,real,recover,nil,true,false,iota,fmt,errors,strings,strconv
 • Keywords2@Dark $0000FF80 $001A1A1A
 • Operators $00D81CDD $00F9F9F9
 +-*/%=<>!&|^:;,.()[]{}
@@ -38,5 +38,8 @@ braces
 • Strings2 $00008CFF $00F9F9F9
 '
 • Strings2@Dark $000077F9 $001A1A1A
+• Strings3 $00008CFF $00F9F9F9
+`
+• Strings3@Dark $000077F9 $001A1A1A
 • StrEscape
 \

@@ -50,8 +50,10 @@ function ExeIsConsole(const AExe: string): Boolean;
 // Запустить консольную программу с паузой в конце. AProcess - дескриптор
 // cmd для списка запущенных программ (его закрывает вызывающий), ACon -
 // объект для чтения окна. False - не запустилась, ошибка в AError.
+// AArgs - параметры программы (проект Go: Go_RunArgs)
 function RunConsoleStart(const AExe, ADir: string; var AProcess: THandle;
-  var ACon: TRunConsole; var AError: string): Boolean;
+  var ACon: TRunConsole; var AError: string;
+  const AArgs: string = ''): Boolean;
 
 // Убрать строку "pause" (последняя непустая, кончается на ". . .") и
 // пустые строки в конце
@@ -143,7 +145,8 @@ begin
 end;
 
 function RunConsoleStart(const AExe, ADir: string; var AProcess: THandle;
-  var ACon: TRunConsole; var AError: string): Boolean;
+  var ACon: TRunConsole; var AError: string;
+  const AArgs: string): Boolean;
 var
   ComSpec, Cmd: string;
   StartInfo: TStartupInfo;
@@ -160,7 +163,10 @@ begin
   if (ComSpec = '') or (Length(ComSpec) >= MAX_PATH) then
     ComSpec := 'cmd.exe';
   // /s: cmd снимает только внешние кавычки, путь exe остаётся в своих
-  Cmd := '"' + ComSpec + '" /d /s /c ""' + AExe + '" & echo. & pause"';
+  Cmd := '"' + ComSpec + '" /d /s /c ""' + AExe + '"';
+  if Trim(AArgs) <> '' then
+    Cmd := Cmd + ' ' + Trim(AArgs);
+  Cmd := Cmd + ' & echo. & pause"';
   FillChar(StartInfo, SizeOf(StartInfo), 0);
   StartInfo.cb := SizeOf(StartInfo);
   if not CreateProcess(nil, PChar(Cmd), nil, nil, False,

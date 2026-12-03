@@ -55,6 +55,7 @@ uses
   FolderDlg,    // BrowseFolderDialog
   RosProj,      // настройки проекта ReactOS / LiberNT
   MakeProj,     // настройки проекта C / C++ со сборкой make
+  GoProj,       // настройки проекта Go (go build)
   PciIds,       // список производителей PCI по умолчанию
   Dialogs,      // TOpenDialog
   // Окна сообщений по теме - последним, поверх Dialogs
@@ -286,6 +287,18 @@ type
     edRosRun: TUiEdit;
     // Рамка проекта C / C++: сборка make (BuildMakeControls)
     grpMake: TUiGroupBox;
+    // Рамка проекта Go: go build (BuildGoControls)
+    grpGo: TUiGroupBox;
+    edGoDir: TUiEdit;
+    btnGoDir: TUiButton;
+    edGoOutput: TUiEdit;
+    btnGoOutput: TUiButton;
+    edGoFlags: TUiEdit;
+    edGoTool: TUiEdit;
+    btnGoTool: TUiButton;
+    chkGoCgo: TUiCheckBox;
+    edGoRunArgs: TUiEdit;
+    edGoRunDir: TUiEdit;
     edMakeDir: TUiEdit;
     btnMakeDir: TUiButton;
     cbMakeFile: TUiComboBox;
@@ -337,6 +350,10 @@ type
     procedure BuildRosControls;
     procedure BuildLazControls;
     procedure BuildMakeControls;
+    procedure BuildGoControls;
+    procedure btnGoDirClick(Sender: TObject);
+    procedure btnGoOutputClick(Sender: TObject);
+    procedure btnGoToolClick(Sender: TObject);
     function  MakeProjectDir: string;
     function  MakeDirFull: string;
     procedure btnMakeDirClick(Sender: TObject);
@@ -423,6 +440,10 @@ type
     // папки проекта (edDir), если они внутри неё
     procedure SetMakeSettings(const ASettings: TMakeSettings);
     procedure GetMakeSettings(var ASettings: TMakeSettings);
+    // Выбран тип Go; рамка Go - заполнить по настройкам проекта и прочитать
+    function IsGoType: Boolean;
+    procedure SetGoSettings(const ASettings: TGoSettings);
+    procedure GetGoSettings(var ASettings: TGoSettings);
     // Записать .dof, .dpr и .res. AChanged - было ли что записано. Что
     // сделано и ошибки - строками в ALog.
     function SaveDelphiOptions(ALog: TStrings; out AChanged: Boolean): Boolean;
@@ -449,6 +470,7 @@ const
   CompactFbClientHeight = 306;
   CompactLazClientHeight = 376;
   CompactMakeClientHeight = 484;
+  CompactGoClientHeight = 484;
   FullClientHeight = 560;
   // Строка цели сборки (Project Properties): поле под типом и пояснение
   // под ним; рамки RapidQ, FreeBASIC, ReactOS, Lazarus ниже на столько же
@@ -478,6 +500,7 @@ begin
   BuildRosControls;
   BuildLazControls;
   BuildMakeControls;
+  BuildGoControls;
   BuildRqKindControls;
   BuildTargetControls;
   SetOptionsVisible(False);
@@ -510,6 +533,8 @@ begin
     grpLaz.Visible := CompareText(cbType.Text, 'Lazarus') = 0;
   if grpMake <> nil then
     grpMake.Visible := IsMakeType;
+  if grpGo <> nil then
+    grpGo.Visible := IsGoType;
   if cbRqKind <> nil then
   begin
     cbRqKind.Visible := FRqKindShown and grpRqInc.Visible;
@@ -528,6 +553,8 @@ begin
     ClientHeight := CompactLazClientHeight
   else if (grpMake <> nil) and grpMake.Visible then
     ClientHeight := CompactMakeClientHeight
+  else if (grpGo <> nil) and grpGo.Visible then
+    ClientHeight := CompactGoClientHeight
   else
     ClientHeight := CompactClientHeight;
   if FTargetShown and not tsOptions.TabVisible then
@@ -1186,6 +1213,216 @@ begin
     ASettings.ProjectDir, edMakeRunDir.Text));
 end;
 
+// Рамка проекта Go - на месте рамки папки inc:
+//   Папка пакета  [пусто - папка проекта       ] [...]
+//   exe           [пусто - <папка>.exe          ] [...]
+//   Ключи         [-ldflags "-s -w"             ]
+//   go.exe        [пусто - свой tools\go или найденный] [...]
+//   [ ] cgo (CGO_ENABLED=1, gcc 64-битного MinGW unIDE)
+//   Параметры     [                             ]
+//   Папка запуска [пусто - папка exe            ]
+//   пояснение
+procedure TDlgNewPrj.BuildGoControls;
+const
+  LabelLeft = 12;
+  FieldLeft = 130;
+
+  procedure AddLabel(ATop: Integer; const ACaption: string);
+  var
+    RowLabel: TLabel;
+  begin
+    RowLabel := TLabel.Create(Self);
+    RowLabel.Parent := grpGo;
+    RowLabel.SetBounds(LabelLeft, ATop + 4, FieldLeft - LabelLeft - 4, 13);
+    RowLabel.Caption := ACaption;
+  end;
+
+  function AddEdit(ATop, AWidth: Integer; const AHint: string): TUiEdit;
+  begin
+    Result := TUiEdit.Create(Self);
+    Result.Parent := grpGo;
+    Result.SetBounds(FieldLeft, ATop, AWidth, 21);
+    Result.Hint := AHint;
+    Result.ShowHint := True;
+  end;
+
+  function AddButton(ATop: Integer; const AHint: string;
+                     AClick: TNotifyEvent): TUiButton;
+  begin
+    Result := TUiButton.Create(Self);
+    Result.Parent := grpGo;
+    Result.SetBounds(FieldLeft + 536, ATop - 1, 30, 23);
+    Result.Caption := '...';
+    Result.Hint := AHint;
+    Result.ShowHint := True;
+    Result.OnClick := AClick;
+  end;
+
+var
+  NoteLabel: TLabel;
+begin
+  if grpGo <> nil then
+    Exit;
+  grpGo := TUiGroupBox.Create(Self);
+  grpGo.Parent := tsProject;
+  grpGo.SetBounds(grpRqInc.Left, grpRqInc.Top, grpRqInc.Width, 250);
+  grpGo.Caption := 'Go: сборка go build (Go ' + GoVersion + ' для Windows 7)';
+  grpGo.Visible := False;
+
+  AddLabel(22, 'Папка пакета');
+  edGoDir := AddEdit(22, 530, 'Папка пакета main: в ней запускается go ' +
+    'build. Внутри папки проекта - от неё. Пусто - папка проекта');
+  btnGoDir := AddButton(22, 'Выбрать папку пакета', btnGoDirClick);
+
+  AddLabel(50, 'exe');
+  edGoOutput := AddEdit(50, 530, 'Куда go build пишет программу (-o). ' +
+    'Пусто - <папка пакета>\<имя папки>.exe');
+  btnGoOutput := AddButton(50, 'Выбрать файл exe', btnGoOutputClick);
+
+  AddLabel(78, 'Ключи go build');
+  edGoFlags := AddEdit(78, 566, 'Дополнительные ключи go build, например ' +
+    '-ldflags "-s -w" (меньше exe) или -ldflags "-H windowsgui" (без окна ' +
+    'консоли), -tags ..., -trimpath');
+
+  AddLabel(106, 'go.exe');
+  edGoTool := AddEdit(106, 530, 'go.exe полным путём. Пусто - свой Go unIDE ' +
+    '(tools\go, меню Instruments), иначе первый найденный в системе, ' +
+    'который работает в этой Windows (в Windows 7 - не новее Go 1.20)');
+  btnGoTool := AddButton(106, 'Выбрать go.exe', btnGoToolClick);
+
+  chkGoCgo := TUiCheckBox.Create(Self);
+  chkGoCgo.Parent := grpGo;
+  chkGoCgo.SetBounds(FieldLeft, 134, 566, 17);
+  chkGoCgo.Caption := 'cgo (CGO_ENABLED=1, gcc 64-битного MinGW unIDE в ' +
+                      'PATH сборки)';
+  chkGoCgo.Hint := 'Нужен пакетам с import "C". Выключен - CGO_ENABLED=0: ' +
+    'сборка без компилятора C';
+  chkGoCgo.ShowHint := True;
+
+  AddLabel(158, 'Параметры');
+  edGoRunArgs := AddEdit(158, 566, 'Параметры программы для Run');
+
+  AddLabel(186, 'Папка запуска');
+  edGoRunDir := AddEdit(186, 566, 'Рабочая папка программы. Пусто - папка ' +
+    'exe');
+
+  NoteLabel := TLabel.Create(Self);
+  NoteLabel.Parent := grpGo;
+  NoteLabel.AutoSize := False;
+  NoteLabel.WordWrap := True;
+  NoteLabel.SetBounds(LabelLeft, 214, 690, 28);
+  NoteLabel.Caption := 'Compile: go build -o <exe> <ключи> . в папке пакета ' +
+    '(без go.mod - файлы .go папки). Run: exe с параметрами. Пути без ' +
+    'диска - от папки проекта.';
+end;
+
+function TDlgNewPrj.IsGoType: Boolean;
+begin
+  Result := GoProjectType(cbType.Text);
+end;
+
+procedure TDlgNewPrj.btnGoDirClick(Sender: TObject);
+var
+  FolderPath, PrjDir: string;
+begin
+  PrjDir := Trim(edDir.Text);
+  if PrjDir <> '' then
+    PrjDir := IncludeTrailingPathDelimiter(PrjDir);
+  FolderPath := GoPathFromStore(PrjDir, edGoDir.Text);
+  if FolderPath = '' then
+    FolderPath := ExcludeTrailingPathDelimiter(PrjDir);
+  if not BrowseFolderDialog('Папка пакета Go', FolderPath) then
+    Exit;
+  edGoDir.Text := GoPathToStore(PrjDir, FolderPath);
+end;
+
+procedure TDlgNewPrj.btnGoOutputClick(Sender: TObject);
+var
+  SaveDlg: TSaveDialog;
+  PrjDir: string;
+begin
+  PrjDir := Trim(edDir.Text);
+  if PrjDir <> '' then
+    PrjDir := IncludeTrailingPathDelimiter(PrjDir);
+  SaveDlg := TSaveDialog.Create(Self);
+  try
+    SaveDlg.Filter := 'Программы (*.exe)|*.exe|*.*|*.*';
+    SaveDlg.DefaultExt := 'exe';
+    if Trim(edGoOutput.Text) <> '' then
+      SaveDlg.InitialDir := ExtractFilePath(GoPathFromStore(PrjDir,
+                                                            edGoOutput.Text))
+    else
+      SaveDlg.InitialDir := PrjDir;
+    if SaveDlg.Execute then
+      edGoOutput.Text := GoPathToStore(PrjDir, SaveDlg.FileName);
+  finally
+    SaveDlg.Free;
+  end;
+end;
+
+procedure TDlgNewPrj.btnGoToolClick(Sender: TObject);
+var
+  OpenDlg: TOpenDialog;
+  PrjDir: string;
+begin
+  PrjDir := Trim(edDir.Text);
+  if PrjDir <> '' then
+    PrjDir := IncludeTrailingPathDelimiter(PrjDir);
+  OpenDlg := TOpenDialog.Create(Self);
+  try
+    OpenDlg.Filter := 'go.exe|go.exe|*.exe|*.exe';
+    if Trim(edGoTool.Text) <> '' then
+      OpenDlg.InitialDir := ExtractFilePath(GoPathFromStore(PrjDir,
+                                                            edGoTool.Text));
+    if OpenDlg.Execute then
+      edGoTool.Text := GoPathToStore(PrjDir, OpenDlg.FileName);
+  finally
+    OpenDlg.Free;
+  end;
+end;
+
+procedure TDlgNewPrj.SetGoSettings(const ASettings: TGoSettings);
+var
+  PkgText: string;
+begin
+  BuildGoControls;
+  PkgText := GoPathToStore(ASettings.ProjectDir, ASettings.PkgDir);
+  if PkgText = '.' then
+    PkgText := '';
+  edGoDir.Text := PkgText;
+  // exe по умолчанию - пустое поле: он следует за папкой пакета
+  if CompareText(ASettings.Output, GoDefaultOutput(ASettings.PkgDir)) = 0 then
+    edGoOutput.Text := ''
+  else
+    edGoOutput.Text := GoPathToStore(ASettings.ProjectDir, ASettings.Output);
+  edGoFlags.Text := ASettings.Flags;
+  edGoTool.Text := GoPathToStore(ASettings.ProjectDir, ASettings.Tool);
+  chkGoCgo.Checked := ASettings.Cgo;
+  edGoRunArgs.Text := ASettings.RunArgs;
+  edGoRunDir.Text := GoPathToStore(ASettings.ProjectDir, ASettings.RunDir);
+  UpdateRqIncVisible;
+end;
+
+procedure TDlgNewPrj.GetGoSettings(var ASettings: TGoSettings);
+begin
+  BuildGoControls;
+  ASettings.ProjectDir := Trim(edDir.Text);
+  if ASettings.ProjectDir <> '' then
+    ASettings.ProjectDir := IncludeTrailingPathDelimiter(ASettings.ProjectDir);
+  ASettings.PkgDir := ExcludeTrailingPathDelimiter(GoPathFromStore(
+    ASettings.ProjectDir, edGoDir.Text));
+  if ASettings.PkgDir = '' then
+    ASettings.PkgDir := ExcludeTrailingPathDelimiter(ASettings.ProjectDir);
+  ASettings.Package := '.';
+  ASettings.Output := GoPathFromStore(ASettings.ProjectDir, edGoOutput.Text);
+  ASettings.Flags := Trim(edGoFlags.Text);
+  ASettings.Tool := GoPathFromStore(ASettings.ProjectDir, edGoTool.Text);
+  ASettings.Cgo := chkGoCgo.Checked;
+  ASettings.RunArgs := Trim(edGoRunArgs.Text);
+  ASettings.RunDir := ExcludeTrailingPathDelimiter(GoPathFromStore(
+    ASettings.ProjectDir, edGoRunDir.Text));
+end;
+
 procedure TDlgNewPrj.cbTypeChange(Sender: TObject);
 begin
   UpdateRqIncVisible;
@@ -1257,6 +1494,8 @@ begin
       grpLaz.Top := grpLaz.Top + TargetRowShift;
     if grpMake <> nil then
       grpMake.Top := grpMake.Top + TargetRowShift;
+    if grpGo <> nil then
+      grpGo.Top := grpGo.Top + TargetRowShift;
   end;
   if AProjectDir <> '' then
     FTargetDir := IncludeTrailingPathDelimiter(AProjectDir)

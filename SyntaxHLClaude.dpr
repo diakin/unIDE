@@ -130,6 +130,7 @@ uses
   MingwTool in 'MingwTool.pas',
   DevTools in 'DevTools.pas',
   MakeProj in 'MakeProj.pas',
+  GoProj in 'GoProj.pas',
   ArdSimFonts in 'ArdSimFonts.pas',
   ArdGlyphPanel in 'ArdGlyphPanel.pas',
   ArdSimHost in 'ArdSimHost.pas',
