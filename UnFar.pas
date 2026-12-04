@@ -211,6 +211,13 @@ unit UnFar;
 //    - b.83: Home / End при непустой командной строке - каретка в начало /
 //      конец строки; строка пуста - по-прежнему курсор панели на первый /
 //      последний файл.
+//    - b.84: командная строка занята (запущенная программа ещё работает,
+//      например сервер) - Enter на exe, com, bat, cmd в панели и команда из
+//      строки не отклоняются: запускаются в своём окне консоли (cmd.exe /K,
+//      окно остаётся открытым), прежняя продолжает работать, Ctrl+Break
+//      прерывает её. Оконная (GUI) программа из панели запускается сразу,
+//      мимо cmd.exe и окна вывода. cd, X:, cls выполняются и при занятой
+//      строке.
 //  Остальные клавиши FAR пока сообщают в строке состояния, что не сделаны
 //  (F2, F12 - заглушки по плану).
 //
@@ -247,7 +254,7 @@ uses
   SchemeData, FarFileOp{$IFDEF FPC}, uRegExpr{$ENDIF};
 
 const
-  FarBuild = 'b.83';
+  FarBuild = 'b.84';
   // После копирования полного пути копипаста не работает столько мс (по
   // умолчанию; задаётся в F9 - Options - Panel settings), предел - 60 с
   FarPathCopyPauseDefault = 3000;
@@ -972,6 +979,7 @@ type
     procedure CmdExecute;
     function CmdBuiltin(const ACommand: WideString): Boolean;
     procedure CmdRun(const ACommand: WideString);
+    function CmdRunSeparate(const ACommand: WideString): Boolean;
     procedure CmdHistoryAdd(const ACommand: WideString);
     procedure DrawCmdLine;
     procedure DrawOutput(ATopRow, ABottomRow: Integer);
@@ -2082,6 +2090,53 @@ begin
       Exit;
     end;
 end;
+
+{$IFNDEF UNIX}
+// exe - оконная программа (заголовок PE: Subsystem = 2, Windows GUI)?
+// Консольная, не PE или не прочитать - False
+function FarExeIsGui(const AFileName: WideString): Boolean;
+const
+  SubsystemGui = 2;
+  // Subsystem - со смещения 68 в необязательном заголовке (PE32 и PE32+)
+  SubsystemOffset = 4 + 20 + 68;
+var
+  FileHandle: THandle;
+  Header: array[0..63] of Byte;
+  PeHeader: array[0..SubsystemOffset + 1] of Byte;
+  ReadCount: DWORD;
+  PeOffset: LongInt;
+begin
+  Result := False;
+  FileHandle := FarCreateFile(PWideChar(AFileName), GENERIC_READ,
+    FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING, 0, 0);
+  if FileHandle = INVALID_HANDLE_VALUE then
+    Exit;
+  try
+    ReadCount := 0;
+    if not ReadFile(FileHandle, Header[0], SizeOf(Header), ReadCount, nil) or
+       (ReadCount <> SizeOf(Header)) or (Header[0] <> Ord('M')) or
+       (Header[1] <> Ord('Z')) then
+      Exit;
+    // e_lfanew - смещение заголовка PE
+    Move(Header[$3C], PeOffset, SizeOf(PeOffset));
+    if (PeOffset <= 0) or (PeOffset > 64 * 1024 * 1024) then
+      Exit;
+    if SetFilePointer(FileHandle, PeOffset, nil, FILE_BEGIN) = $FFFFFFFF then
+      Exit;
+    ReadCount := 0;
+    if not ReadFile(FileHandle, PeHeader[0], SizeOf(PeHeader), ReadCount,
+       nil) or (ReadCount <> SizeOf(PeHeader)) then
+      Exit;
+    if (PeHeader[0] <> Ord('P')) or (PeHeader[1] <> Ord('E')) or
+       (PeHeader[2] <> 0) or (PeHeader[3] <> 0) then
+      Exit;
+    Result := (PeHeader[SubsystemOffset] or
+      (PeHeader[SubsystemOffset + 1] shl 8)) = SubsystemGui;
+  finally
+    CloseHandle(FileHandle);
+  end;
+end;
+{$ENDIF}
 
 // Текст в буфер обмена (CF_UNICODETEXT; CF_TEXT Windows сделает сама)
 function FarCopyToClipboard(AOwnerWnd: HWND; const AText: WideString): Boolean;
@@ -6473,10 +6528,28 @@ begin
   if (Ext = 'exe') or (Ext = 'com') or (Ext = 'bat') or (Ext = 'cmd') then
 {$ENDIF}
   begin
+{$IFNDEF UNIX}
+    // Оконная программа: вывода в консоль у неё нет - сразу, мимо cmd.exe
+    // (и мимо занятой командной строки)
+    if (Ext = 'exe') and FarExeIsGui(Panel.Path + Name) then
+    begin
+      ShellOpen(Panel.Path + Name, Panel.Path);
+      Exit;
+    end;
+{$ENDIF}
     if FCmdProc <> nil then
     begin
+{$IFDEF UNIX}
       Status(FarProduct + ': прежняя команда ещё выполняется (Ctrl+Break - ' +
         'прервать; Shift+Enter - запустить в своём окне)');
+{$ELSE}
+      // Строка занята (программа ещё работает) - в своём окне консоли
+      CmdHistoryAdd(FarQuoteName(Name));
+      if CmdRunSeparate(WideString('""') + Name + WideString('""')) then
+        Status(FarProduct + ': прежняя команда ещё выполняется - ' +
+          string(Name) + ' запущен в своём окне (Ctrl+Break - прервать ' +
+          'прежнюю)');
+{$ENDIF}
       Exit;
     end;
     CmdHistoryAdd(FarQuoteName(Name));
@@ -13265,8 +13338,27 @@ begin
     Exit;
   if FCmdProc <> nil then
   begin
+    // Строка занята (программа ещё работает): cd, X:, cls - здесь же,
+    // остальное - в своём окне консоли
+    CmdHistoryAdd(Command);
+    CmdSetText('');
+    FOutScroll := 0;
+    OutLine(PromptText + Command);
+    if CmdBuiltin(Command) then
+    begin
+      Invalidate;
+      Exit;
+    end;
+{$IFDEF UNIX}
     Status(FarProduct + ': прежняя команда ещё выполняется (Ctrl+Break - ' +
       'прервать)');
+    CmdSetText(Command);
+{$ELSE}
+    if CmdRunSeparate(Command) then
+      Status(FarProduct + ': прежняя команда ещё выполняется - новая ' +
+        'запущена в своём окне (Ctrl+Break - прервать прежнюю)');
+{$ENDIF}
+    Invalidate;
     Exit;
   end;
   CmdHistoryAdd(Command);
@@ -13394,6 +13486,43 @@ begin
     ComSpec := 'cmd.exe';
   StartProcess(WideString('"') + ComSpec + WideString('" /C ') + ACommand,
     ActivePanel.Path, False);
+{$ENDIF}
+end;
+
+// Команда в своём окне консоли (командная строка занята прежней):
+// cmd.exe /K в папке активной панели - окно остаётся открытым после конца
+// программы, вывод виден. False - не запустить (причина - в строке
+// состояния)
+function TFarView.CmdRunSeparate(const ACommand: WideString): Boolean;
+var
+  ComSpec, Params, WorkDir: WideString;
+  EnvBuffer: array[0..MAX_PATH] of WideChar;
+  EnvLen: DWORD;
+  ResultCode: Integer;
+begin
+{$IFDEF UNIX}
+  Result := False;
+  EnvLen := 0;
+  EnvBuffer[0] := #0;
+  ComSpec := '';
+  Params := ACommand;
+  WorkDir := '';
+  ResultCode := 0;
+{$ELSE}
+  EnvLen := FarGetEnvVar('ComSpec', EnvBuffer, MAX_PATH + 1);
+  if (EnvLen > 0) and (EnvLen <= MAX_PATH) then
+    ComSpec := PWideChar(@EnvBuffer[0])
+  else
+    ComSpec := 'cmd.exe';
+  Params := WideString('/K ') + ACommand;
+  WorkDir := ActivePanel.Path;
+  ResultCode := Integer(FarShellExecute(GetParentFormHandle, nil,
+    PWideChar(ComSpec), PWideChar(Params), PWideChar(WorkDir),
+    SW_SHOWNORMAL));
+  Result := ResultCode > 32;
+  if not Result then
+    Status(FarProduct + ': команду не запустить в своём окне: ' +
+      SysErrorMessage(ResultCode));
 {$ENDIF}
 end;
 
