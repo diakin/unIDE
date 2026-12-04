@@ -218,6 +218,11 @@ unit UnFar;
 //      прерывает её. Оконная (GUI) программа из панели запускается сразу,
 //      мимо cmd.exe и окна вывода. cd, X:, cls выполняются и при занятой
 //      строке.
+//    - b.85: Schemes - File types: F4 - править схему строки (вкладка
+//      Color schemes; в строке состояния - какие ещё расширения ею
+//      подсвечены), F5 - своя копия схемы для расширения (<ext>.clr из
+//      схемы строки, правка не трогает общую схему; строка alias.ini этого
+//      расширения убирается). Копия пишется по Save & Exit.
 //  Остальные клавиши FAR пока сообщают в строке состояния, что не сделаны
 //  (F2, F12 - заглушки по плану).
 //
@@ -254,7 +259,7 @@ uses
   SchemeData, FarFileOp{$IFDEF FPC}, uRegExpr{$ENDIF};
 
 const
-  FarBuild = 'b.84';
+  FarBuild = 'b.85';
   // После копирования полного пути копипаста не работает столько мс (по
   // умолчанию; задаётся в F9 - Options - Panel settings), предел - 60 с
   FarPathCopyPauseDefault = 3000;
@@ -1217,6 +1222,9 @@ type
     procedure SwDropCancel;
     procedure SwAddTypeDone;
     procedure SwDeleteType;
+    function SwTypeUsers(const AKey: string): string;
+    procedure SwEditTypeScheme;
+    procedure SwCopyTypeScheme;
     procedure SwClose;
     procedure SwSaveExit;
     procedure SwButton(AIndex: Integer);
@@ -17964,8 +17972,8 @@ begin
         1:
           Status(FarProduct + ': пробел - вкл/выкл');
       else
-        Status(FarProduct + ': Enter - схема, Ins - добавить, Del - ' +
-          'удалить (alias.ini)');
+        Status(FarProduct + ': Enter - выбрать схему, F4 - править схему, ' +
+          'F5 - своя копия, Ins - добавить, Del - удалить (alias.ini)');
       end;
     swzLine:
       if FSwPage = 0 then
@@ -18197,6 +18205,132 @@ begin
     FSwTypeRow := 0;
 end;
 
+// Расширения, подсвеченные схемой AKey: '*.bas, *.cfg'
+function TFarView.SwTypeUsers(const AKey: string): string;
+var
+  RowIdx: Integer;
+begin
+  Result := '';
+  for RowIdx := 0 to High(FSwTypes) do
+    if (FSwTypes[RowIdx].Scheme = AKey) and
+       ((FSwTypes[RowIdx].Kind = 2) or
+        not FileExists(FSchemesDir + FSwTypes[RowIdx].Ext + '.clr')) then
+    begin
+      if Result <> '' then
+        Result := Result + ', ';
+      Result := Result + '*.' + FSwTypes[RowIdx].Ext;
+    end;
+end;
+
+// File types, F4: схема строки - на вкладку Color schemes
+procedure TFarView.SwEditTypeScheme;
+var
+  SchemeKey, Users: string;
+begin
+  if (FSwTypeRow < 0) or (FSwTypeRow > High(FSwTypes)) or
+     (FSwTypes[FSwTypeRow].Scheme = '') then
+    Exit;
+  SchemeKey := FSwTypes[FSwTypeRow].Scheme;
+  SwSelectScheme(SchemeKey);
+  if FSwCur < 0 then
+    Exit;
+  FSwPage := 0;
+  FSwFocus := swzGrid;
+  Users := SwTypeUsers(SchemeKey);
+  if Pos(',', Users) > 0 then
+    Status(FarProduct + ': ' + SchemeKey + '.clr - общая для ' + Users +
+      '; своя схема для одного расширения - F5 на вкладке File types')
+  else
+    SwHint;
+end;
+
+// File types, F5: своя схема <ext>.clr - копия схемы строки. В памяти,
+// пишется по Save & Exit; строка alias.ini расширения - на удаление
+procedure TFarView.SwCopyTypeScheme;
+var
+  ExtName, SourceKey: string;
+  Scheme: TClrScheme;
+  NameIdx: Integer;
+begin
+  if (FSwTypeRow < 0) or (FSwTypeRow > High(FSwTypes)) then
+    Exit;
+  ExtName := FSwTypes[FSwTypeRow].Ext;
+  SourceKey := FSwTypes[FSwTypeRow].Scheme;
+  if (FSwTypes[FSwTypeRow].Kind = 2) or (SourceKey = ExtName) then
+  begin
+    Status(FarProduct + ': у *.' + ExtName + ' уже своя схема ' + ExtName +
+      '.clr - F4 - править');
+    Exit;
+  end;
+  if FileExists(FSchemesDir + ExtName + '.clr') then
+  begin
+    Status(FarProduct + ': файл ' + ExtName + '.clr уже есть - он и ' +
+      'действует для *.' + ExtName);
+    Exit;
+  end;
+  if SourceKey = '' then
+  begin
+    Status(FarProduct + ': у строки нет схемы - Enter - выбрать');
+    Exit;
+  end;
+  // Источник - с правками, если уже открыт в окне
+  Scheme := SchemeLoadForEdit(FSchemesDir, SourceKey, FSchemeTheme,
+    FSchemeFontColor, FSchemeBgColor);
+  if Scheme = nil then
+  begin
+    Status(FarProduct + ': схема не прочитана: ' + SourceKey + '.clr');
+    Exit;
+  end;
+  for NameIdx := 0 to High(FSwSchemes) do
+    if (FSwSchemes[NameIdx].Key = SourceKey) and
+       FSwSchemes[NameIdx].Dirty then
+    begin
+      // Несохранённые правки источника переходят в копию: источник
+      // пишется в <ext>.clr, читается как схема расширения, файл убирается
+      // (запишется по Save & Exit)
+      FreeAndNil(Scheme);
+      try
+        FSwSchemes[NameIdx].Scheme.SaveClrSchemaTo(FSchemesDir + ExtName +
+          '.clr');
+        Scheme := SchemeLoadForEdit(FSchemesDir, ExtName, FSchemeTheme,
+          FSchemeFontColor, FSchemeBgColor);
+      except
+        Scheme := nil;
+      end;
+      SysUtils.DeleteFile(FSchemesDir + ExtName + '.clr');
+      if Scheme = nil then
+      begin
+        Status(FarProduct + ': копия не прочитана: ' + ExtName + '.clr');
+        Exit;
+      end;
+      Break;
+    end;
+  SetLength(FSwSchemes, Length(FSwSchemes) + 1);
+  FSwSchemes[High(FSwSchemes)].Key := ExtName;
+  FSwSchemes[High(FSwSchemes)].Scheme := Scheme;
+  FSwSchemes[High(FSwSchemes)].Dirty := True;
+  // В список файлов схем - по алфавиту, после •default•.clr
+  if FSwNames.IndexOf(ExtName) < 0 then
+  begin
+    NameIdx := 1;
+    while (NameIdx < FSwNames.Count) and (FSwNames[NameIdx] < ExtName) do
+      Inc(NameIdx);
+    FSwNames.Insert(NameIdx, ExtName);
+  end;
+  if (FSwTypes[FSwTypeRow].Kind = 0) and
+     (FSwTypesDel.IndexOf(ExtName) < 0) then
+    FSwTypesDel.Add(ExtName);
+  FSwTypes[FSwTypeRow].Scheme := ExtName;
+  FSwTypes[FSwTypeRow].Kind := 2;
+  FSwTypes[FSwTypeRow].From := SchemeFromOwn;
+  FSwTypes[FSwTypeRow].Changed := True;
+  SwSelectScheme(ExtName);
+  FSwPage := 0;
+  FSwFocus := swzGrid;
+  Status(FarProduct + ': ' + ExtName + '.clr - копия ' + SourceKey +
+    '.clr для *.' + ExtName + '; запишется по Save & Exit');
+end;
+
 procedure TFarView.SwClose;
 begin
   FSwOpen := False;
@@ -18241,7 +18375,8 @@ begin
     if not SchemeAliasSet(FSchemesDir, FSwTypesDel[RowIdx], '') then
       FailText := 'alias.ini';
   for RowIdx := 0 to High(FSwTypes) do
-    if FSwTypes[RowIdx].Changed and (FSwTypes[RowIdx].Scheme <> '') then
+    if FSwTypes[RowIdx].Changed and (FSwTypes[RowIdx].Scheme <> '') and
+       (FSwTypes[RowIdx].Kind = 0) then
     begin
       if SchemeAliasSet(FSchemesDir, FSwTypes[RowIdx].Ext,
          FSwTypes[RowIdx].Scheme) then
@@ -18526,8 +18661,13 @@ begin
               else
                 SwFixCol(1);
             end;
+          VK_F5:
+            if FSwPage = 2 then
+              SwCopyTypeScheme;
           VK_RETURN, VK_SPACE, VK_F4:
-            if FSwPage = 0 then
+            if (FSwPage = 2) and (AKey = VK_F4) then
+              SwEditTypeScheme
+            else if FSwPage = 0 then
             begin
               if (AKey <> VK_F4) and (FSwCol < 2) and SwCellOk(SwSection,
                  FSwCol) then
@@ -18929,8 +19069,9 @@ begin
             FSwFocus = swzLine);
         end
         else
-          PutText(Inner, Row, InnerW, 'Ins - добавить, Del - удалить строку ' +
-            'alias.ini, Enter - схема', FarBlend(Fore, Back, 40), Back);
+          PutText(Inner, Row, InnerW, 'Enter - схема, F4 - править, ' +
+            'F5 - своя копия, Ins - добавить, Del - удалить',
+            FarBlend(Fore, Back, 40), Back);
       end;
   end;
 
