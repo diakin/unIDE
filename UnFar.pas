@@ -223,6 +223,15 @@ unit UnFar;
 //      подсвечены), F5 - своя копия схемы для расширения (<ext>.clr из
 //      схемы строки, правка не трогает общую схему; строка alias.ini этого
 //      расширения убирается). Копия пишется по Save & Exit.
+//    - b.86: архивы 7z, zip, tar, wim меняются в панели (7z.exe a / d / rn):
+//      F5 / F6 из папки в архив другой панели (в его текущую папку; F6 -
+//      потом удалить с диска), F8 / Shift+Del - удалить из архива, Shift+F6
+//      - переименовать, F7 - папка в архиве, F6 из архива - распаковать и
+//      удалить из архива. F3 / F4 на файле в архиве - просмотр / редактор
+//      (файл во временной папке), запись в редакторе (F2) - обратно в
+//      архив. После изменения архив перечитывается. Вложенный архив и
+//      форматы, которые 7-Zip только читает (rar, cab, iso...), не
+//      меняются.
 //  Остальные клавиши FAR пока сообщают в строке состояния, что не сделаны
 //  (F2, F12 - заглушки по плану).
 //
@@ -259,7 +268,7 @@ uses
   SchemeData, FarFileOp{$IFDEF FPC}, uRegExpr{$ENDIF};
 
 const
-  FarBuild = 'b.85';
+  FarBuild = 'b.86';
   // После копирования полного пути копипаста не работает столько мс (по
   // умолчанию; задаётся в F9 - Options - Panel settings), предел - 60 с
   FarPathCopyPauseDefault = 3000;
@@ -314,7 +323,8 @@ type
     fdFtpCopy, fdFtpMkDir, fdFtpDelFiles, fdFtpOverwrite, fdAttr,
     fdOverwrite, fdOverRename, fdEditReplace, fdEditReplAsk,
     fdSelectMask, fdDeselectMask, fdFtpAbort, fdPanelSettings,
-    fdDelFolder, fdDelReadOnly, fdOpError, fdOpAbort);
+    fdDelFolder, fdDelReadOnly, fdOpError, fdOpAbort,
+    fdArcPut, fdArcDelete, fdArcRename);
 
   // Строка окна с несколькими полями (Shift+F1): поле ввода или выбор из
   // нескольких значений
@@ -369,7 +379,10 @@ type
   TFarArcLevels = array of TFarArcLevel;
 
   // Что делает запущенный 7z.exe
-  TFarArcAction = (aaNone, aaList, aaExtract, aaOpenFile, aaAdd);
+  // aaPut - добавить в открытый архив (F5 / F6 в архив, F7, запись F4),
+  // aaDelete - удалить из архива (F8), aaRename - переименовать (Shift+F6)
+  TFarArcAction = (aaNone, aaList, aaExtract, aaOpenFile, aaAdd, aaPut,
+    aaDelete, aaRename);
 
 
   // Сортировка панели (порядок - как в меню Ctrl+F12 и клавиши Ctrl+F3 ..
@@ -791,6 +804,36 @@ type
     FArcJobTemp: WideString;      // временная папка распаковки (с '')
     FArcJobPassword: WideString;
     FArcJobForce: Boolean;        // файл из архива - открыть как архив
+    // Файл из архива: 0 - открыть (Enter), 1 - просмотр (F3), 2 - редактор
+    // (F4, запись F2 - обратно в архив)
+    FArcJobOpenMode: Integer;
+    // Изменение архива (aaPut, aaDelete, aaRename): рабочая папка 7z.exe a
+    // (имена в списке - от неё), папка-заготовка (удаляется после), откуда
+    // перенесено (F6: после упаковки - удалить FArcJobSources), панель
+    // архива (перечитать после), новое имя (aaRename), имя для курсора и
+    // итог для строки состояния после перечитывания
+    FArcJobWorkDir: WideString;
+    FArcJobStage: WideString;
+    FArcJobMoveFrom: WideString;
+    FArcJobMoveIn: Boolean;
+    FArcJobSources: TFarNames;
+    FArcJobSourcePanel: Integer;
+    FArcJobArcPanel: Integer;
+    FArcJobNewName: WideString;
+    FArcJobFocus: WideString;
+    FArcJobReport: string;
+    // Список - перечитывание открытого архива (папка в нём остаётся)
+    FArcJobReread: Boolean;
+    // F6 из архива: после распаковки - удалить распакованное из архива
+    FArcJobMoveOut: Boolean;
+    FDlgArcMove: Boolean;
+    // F4 на файле в архиве: файл во временной папке, её корень (рабочая
+    // папка для 7z.exe a), путь в архиве, архив, пароль; '' - нет
+    FEditArcTemp: WideString;
+    FEditArcRoot: WideString;
+    FEditArcInner: WideString;
+    FEditArcFile: WideString;
+    FEditArcPassword: WideString;
     // Диалог (F5 - F8): рисуется поверх панелей, клавиши - ему
     FDlgKind: TFarDlgKind;
     FDlgTitle: WideString;
@@ -817,6 +860,14 @@ type
     FCopyArcDest: WideString;     // куда распаковали
     FCopyArcCount: Integer;       // сколько верхних элементов
     FCopyArcClean: Boolean;       // 7-Zip закончил без предупреждений
+    // F6 из архива: распакованное - удалить из архива (панель, архив,
+    // папка в нём, имена, пароль)
+    FCopyArcMoveOut: Boolean;
+    FCopyArcPanel: Integer;
+    FCopyArcFile: WideString;
+    FCopyArcPrefix: WideString;
+    FCopyArcNames: TFarNames;
+    FCopyArcPassword: WideString;
     // F8: вопросы о непустых папках и файлах только для чтения
     FDelKeep: array of Boolean;   // по FDlgNames: удалять ли
     FDelAsk: Integer;             // о каком спрашиваем
@@ -1304,7 +1355,7 @@ type
     procedure SzFail(const AText: WideString);
     procedure ArcUp(APanel: TFarPanel);
     procedure ArcOpenItem(ASeparate, AForceArchive: Boolean);
-    procedure StartArcExtract;
+    procedure StartArcExtract(AMove: Boolean);
     procedure StartArcAdd;
     procedure ArcAddConfirm;
     procedure ArcAddFormatChanged(AOldFormat: Integer);
@@ -1339,6 +1390,24 @@ type
     function DlgChoiceCol(const ARow: TFarDlgRow; AValueIndex: Integer): Integer;
     procedure DoArcExtract(const ATarget: WideString);
     procedure ArcError(const AOutput: WideString);
+    // Изменение открытого архива (aaPut, aaDelete, aaRename)
+    function ArcCanChange(APanel: TFarPanel): Boolean;
+    function ArcJobTempDir(const APrefix: WideString): WideString;
+    procedure ArcCleanupStage;
+    procedure ArcReread(APanelIndex: Integer; const AFocus: WideString);
+    procedure ArcChangeDone(AAction: TFarArcAction; AExitCode: DWORD;
+      const AOutput: WideString);
+    procedure ArcOpenFile(AMode: Integer; AForceArchive: Boolean);
+    procedure StartArcPut(AMove: Boolean);
+    procedure DoArcPut;
+    procedure StartArcDelete(ACurrentOnly: Boolean);
+    procedure DoArcDelete;
+    procedure StartArcRename;
+    procedure DoArcRename(const ANewName: WideString);
+    procedure ArcMkDir(const AName: WideString);
+    procedure ArcDeleteNames(APanelIndex: Integer; const AArcFile, APrefix,
+      APassword: WideString; const ANames: TFarNames);
+    procedure ArcUploadEdited;
     procedure DoDelete;
     procedure EditCurrent;
     procedure StartEditNew;
@@ -1650,6 +1719,8 @@ const
   FarFtpMenuData = 'ftp:';
   // Окно Shift+F1: ширина подписей полей; форматы и уровни сжатия (-mx)
   FarDlgCaptionW = 11;
+  // Архивы, которые 7-Zip умеет менять (a, d, rn)
+  FarArcUpdExts = ' 7z zip tar wim ';
   FarArcAddExts: array[0..1] of string = ('.zip', '.7z');
   FarArcAddTypes: array[0..1] of string = ('zip', '7z');
   FarArcAddLevels: array[0..5] of Integer = (0, 1, 3, 5, 7, 9);
@@ -6706,6 +6777,8 @@ begin
   begin
     FArcAction := aaNone;
     FArcJobTemp := '';
+    ArcCleanupStage;
+    FArcJobReread := False;
   end;
   // Окно хода загрузки 7-Zip закрыто (Esc, Cancel) - отмена загрузки
   if (FDlgKind = fdSzProgress) and (FSzThread <> nil) then
@@ -6945,6 +7018,11 @@ begin
   EditText := DlgEditText;
   SavedAction := FArcAction;
   SavedTemp := FArcJobTemp;
+  // Пароль введён или 7-Zip будет загружен - работа с архивом продолжится:
+  // её заготовку (DlgClose) не убирать
+  if ((Kind = fdPassword) and (AButton = 0) and (EditText <> '')) or
+     ((Kind = fdSzOffer) and (AButton = 0)) then
+    FDlgKind := fdNone;
   DlgClose;
   // Окно «нет 7-Zip»: вторая кнопка - страница загрузки 7-Zip в браузере
   if (Kind = fdSzFail) and (AButton = 1) then
@@ -6972,6 +7050,12 @@ begin
       DoEditNew(EditText);
     fdArcExtract:
       DoArcExtract(EditText);
+    fdArcPut:
+      DoArcPut;
+    fdArcDelete:
+      DoArcDelete;
+    fdArcRename:
+      DoArcRename(EditText);
     fdPassword:
       // Повтор работы с архивом с паролем
       if (SavedAction <> aaNone) and (EditText <> '') then
@@ -7176,18 +7260,22 @@ var
   Names: TFarNames;
   Subject, Prompt, Target: WideString;
 begin
-  // Из архива: F5 - распаковать; F6, Shift+F5, Shift+F6 - нельзя
+  // Из архива: F5 - распаковать, F6 - распаковать и удалить из архива,
+  // Shift+F6 - переименовать в архиве; Shift+F5 - нельзя
   if ActivePanel.IsArchive then
   begin
-    if AMove or ACurrentOnly then
+    if ACurrentOnly and AMove then
+      StartArcRename
+    else if ACurrentOnly then
       ArcBlocked
     else
-      StartArcExtract;
+      StartArcExtract(AMove);
     Exit;
   end;
+  // В архив другой панели: F5 - добавить, F6 - добавить и удалить здесь
   if not ACurrentOnly and FPanels[1 - FActive].IsArchive then
   begin
-    Status(FarProduct + ': упаковка в архив - позже (Shift+F1)');
+    StartArcPut(AMove);
     Exit;
   end;
   // F5 на файлы адресов FAR Manager (FTP-плагин) в список адресов FTP
@@ -7250,11 +7338,15 @@ begin
   if (Panel.Count = 0) or (Panel.Cursor < 0) or
      (Panel.Cursor >= Panel.Count) then
     Exit;
-  if ArcBlocked then
-    Exit;
   // Папку F4 не открывает (так в FAR)
   if Panel.FItems[Panel.Cursor].IsDir then
     Exit;
+  // Файл из архива - во временную папку и в редактор; F2 - обратно в архив
+  if Panel.IsArchive then
+  begin
+    ArcOpenFile(2, False);
+    Exit;
+  end;
   OpenEditor(Panel.Path + Panel.FItems[Panel.Cursor].Name);
 end;
 
@@ -7450,7 +7542,12 @@ end;
 
 procedure TFarView.StartMkDir;
 begin
-  if ArcBlocked or (ActivePanel.Path = '') then
+  if ActivePanel.IsArchive then
+  begin
+    if not ArcCanChange(ActivePanel) then
+      Exit;
+  end
+  else if ActivePanel.Path = '' then
     Exit;
   DlgOpen(fdMkDir, 'Make folder', ['Create the folder:'], False, False, True,
     '', ['OK', 'Cancel']);
@@ -7463,8 +7560,12 @@ var
   ItemIndex: Integer;
   What: WideString;
 begin
-  if ArcBlocked then
+  // В архиве: F8 / Shift+Del - удалить из архива (7z.exe d)
+  if ActivePanel.IsArchive then
+  begin
+    StartArcDelete(ACurrentOnly);
     Exit;
+  end;
   Names := CollectNames(ACurrentOnly);
   if Length(Names) = 0 then
     Exit;
@@ -7588,6 +7689,11 @@ begin
   Name := FarTrimW(AName);
   if Name = '' then
     Exit;
+  if ActivePanel.IsArchive then
+  begin
+    ArcMkDir(Name);
+    Exit;
+  end;
   FullPath := FarFullPath(ActivePanel.Path, Name);
   if not FarForceDirs(FullPath) then
   begin
@@ -11782,6 +11888,9 @@ begin
   // Файл с сервера (F4 в панели FTP) - отправить обратно
   if (FEditFtpTemp <> '') and FarSameName(AFileName, FEditFtpTemp) then
     FtpUploadEdited;
+  // Файл из архива (F4 в панели архива) - обратно в архив
+  if (FEditArcTemp <> '') and FarSameName(AFileName, FEditArcTemp) then
+    ArcUploadEdited;
   // Панели, где этот файл, - перечитать (кроме той, где редактор)
   for PanelIndex := 0 to 1 do
     if not EditorShown(PanelIndex) then
@@ -12330,8 +12439,15 @@ begin
   if (Panel.Count = 0) or (Panel.Cursor < 0) or
      (Panel.Cursor >= Panel.Count) then
     Exit;
-  if ArcBlocked then
+  // Файл из архива - во временную папку и в просмотр
+  if Panel.IsArchive then
+  begin
+    if Panel.FItems[Panel.Cursor].IsDir then
+      Status(FarProduct + ': F3 в архиве - просмотр файла')
+    else
+      ArcOpenFile(1, False);
     Exit;
+  end;
   if Panel.FItems[Panel.Cursor].IsUp then
   begin
     Status(FarProduct + ': F3 - просмотр файла или размер папки');
@@ -13676,7 +13792,8 @@ begin
   if ReadCount > 0 then
   begin
     FProcRaw := FProcRaw + Chunk;
-    if FArcAction in [aaAdd, aaExtract, aaOpenFile] then
+    if FArcAction in [aaAdd, aaExtract, aaOpenFile, aaPut, aaDelete,
+       aaRename] then
       ArcAddProgress;
   end;
   // Esc в окне хода распаковки / упаковки - прервать 7z.exe
@@ -13741,6 +13858,7 @@ begin
     if AKill then
     begin
       ArcCleanupTemp;
+      ArcCleanupStage;
       // Упаковку в новый архив прервали - недописанный архив удалить
       if (FArcAction = aaAdd) and not FArcJobExists then
         FarDeleteFile(PWideChar(FArcJobFile));
@@ -14110,8 +14228,8 @@ function TFarView.ArcBlocked: Boolean;
 begin
   Result := ActivePanel.IsArchive;
   if Result then
-    Status(FarProduct + ': в архиве пока только просмотр и распаковка (F5, ' +
-      'Enter)');
+    Status(FarProduct + ': в архиве этого нет (есть Enter, F3, F4, F5, F6, ' +
+      'F7, F8, Shift+F6)');
 end;
 
 // Открыть архив AFile в панели APanelIndex (ANested - внутри текущего
@@ -14128,6 +14246,7 @@ begin
     Exit;
   end;
   FArcAction := aaList;
+  FArcJobReread := False;
   FArcJobPanel := APanelIndex;
   FArcJobFile := AFile;
   FArcJobTitle := ATitle;
@@ -14141,7 +14260,7 @@ end;
 // Запуск 7z.exe для FArcAction (повтор с паролем - тоже сюда)
 procedure TFarView.ArcRun;
 var
-  SevenZip, Command, ListFile: WideString;
+  SevenZip, Command, ListFile, WorkDir: WideString;
   ListText: UTF8String;
   ListHandle: THandle;
   NameIndex: Integer;
@@ -14190,7 +14309,8 @@ begin
         ListText := ListText + UTF8Encode(FarArcToDisk(FArcJobPrefix + '\' +
           FArcJobNames[NameIndex])) + #13#10
       else
-        ListText := ListText + UTF8Encode(FArcJobNames[NameIndex]) + #13#10;
+        ListText := ListText + UTF8Encode(FarArcToDisk(
+          FArcJobNames[NameIndex])) + #13#10;
     end;
     // Файл списка - W-функцией: в пути могут быть символы вне cp1251
     ListOk := False;
@@ -14231,6 +14351,49 @@ begin
         FarArg('@' + ListFile);
       Status(FarProduct + ': упаковка... (Ctrl+Break - прервать)');
     end
+    else if FArcAction in [aaPut, aaDelete, aaRename] then
+    begin
+      // Изменение открытого архива: формат и сжатие - как у архива (7-Zip
+      // берёт их из него). a - имена в списке от рабочей папки (с путём в
+      // архиве), d - пути в архиве (-r- - только эти пути, папка - со
+      // всем содержимым), rn - старый и новый путь
+      case FArcAction of
+        aaPut:
+          Command := Command + ' a';
+        aaDelete:
+          Command := Command + ' d -r-';
+      else
+        Command := Command + ' rn';
+      end;
+      Command := Command + ' -sccUTF-8 -scsUTF-8 -bso0 -bsp1';
+      if FArcJobPassword <> '' then
+      begin
+        Command := Command + ' ' + FarArg('-p' + FArcJobPassword);
+        // Новые файлы - тоже с паролем: 7z - и имена, ZIP - AES-256
+        if FArcAction = aaPut then
+        begin
+          if WideLowerCase(FarNameExt(FArcJobFile)) = '7z' then
+            Command := Command + ' -mhe=on'
+          else if WideLowerCase(FarNameExt(FArcJobFile)) = 'zip' then
+            Command := Command + ' -mem=AES256';
+        end;
+      end;
+      Command := Command + ' ' + FarArg(FArcJobFile);
+      if FArcAction = aaRename then
+        Command := Command + ' ' + FarArg(FarArcToDisk(FArcJobNames[0])) +
+          ' ' + FarArg(FarArcToDisk(FArcJobNewName))
+      else
+        Command := Command + ' ' + FarArg('@' + ListFile);
+      case FArcAction of
+        aaPut:
+          Status(FarProduct + ': добавление в архив... (Ctrl+Break - ' +
+            'прервать)');
+        aaDelete:
+          Status(FarProduct + ': удаление из архива...');
+      else
+        Status(FarProduct + ': переименование в архиве...');
+      end;
+    end
     else
     begin
       // -bsp1 - ход (проценты и имя файла) - в окно хода
@@ -14244,12 +14407,19 @@ begin
       Status(FarProduct + ': распаковка...');
     end;
   end;
-  if not StartProcess(Command, FPanels[FArcJobPanel].Path, True) then
+  // Рабочая папка: aaPut - откуда имена списка, иначе - папка панели
+  if (FArcAction = aaPut) and (FArcJobWorkDir <> '') then
+    WorkDir := FArcJobWorkDir
+  else
+    WorkDir := FPanels[FArcJobPanel].Path;
+  if not StartProcess(Command, WorkDir, True) then
   begin
     ArcCleanupTemp;
+    ArcCleanupStage;
     FArcAction := aaNone;
   end
-  else if FArcAction in [aaExtract, aaOpenFile, aaAdd] then
+  else if FArcAction in [aaExtract, aaOpenFile, aaAdd, aaPut, aaDelete,
+    aaRename] then
     ArcProgressStart;
 end;
 
@@ -14263,15 +14433,27 @@ begin
   if FArcProgress = nil then
     FArcProgress := TFarProgress.Create;
   ParentWnd := GetParentFormHandle;
-  if FArcAction = aaAdd then
-  begin
-    Title := FarProduct + ' - упаковка';
-    Line1 := 'В архив ' + FArcJobFile;
-  end
+  case FArcAction of
+    aaAdd, aaPut:
+      begin
+        Title := FarProduct + ' - упаковка';
+        Line1 := 'В архив ' + FArcJobFile;
+      end;
+    aaDelete:
+      begin
+        Title := FarProduct + ' - удаление из архива';
+        Line1 := 'Архив ' + FArcJobFile;
+      end;
+    aaRename:
+      begin
+        Title := FarProduct + ' - переименование в архиве';
+        Line1 := 'Архив ' + FArcJobFile;
+      end;
   else
-  begin
-    Title := FarProduct + ' - распаковка';
-    Line1 := 'Из архива ' + FArcJobFile;
+    begin
+      Title := FarProduct + ' - распаковка';
+      Line1 := 'Из архива ' + FArcJobFile;
+    end;
   end;
   FArcAddPercent := -1;
   FArcProgress.OnChange := ProgressChanged;
@@ -14313,6 +14495,812 @@ begin
     Exit;
   FarDeleteTree(FArcJobTemp);
   FArcJobTemp := '';
+end;
+
+// ---------------------------------------------------------------------------
+//  Изменение открытого архива (7z.exe a / d / rn): F5 / F6 из обычной папки
+//  в архив, F7 (новая папка), F8 / Shift+Del, Shift+F6, F6 из архива
+//  (распаковать и удалить), запись F2 файла, открытого F4 из архива. 7-Zip
+//  меняет только 7z, zip, tar, wim; вложенный архив (копия во временной
+//  папке) не меняется. После изменения архив перечитывается, папка в нём
+//  остаётся.
+//  В папку архива (не в корень) 7z.exe a кладёт файлы только с тем путём,
+//  что в списке, поэтому сначала - заготовка: папка с путём из архива,
+//  в ней файлы жёсткими ссылками (на том же диске - без копирования), а
+//  где ссылка не выходит - копией.
+// ---------------------------------------------------------------------------
+
+// Расширение файла архива (строчными, без точки) - по имени, без папок
+function FarArcFileExt(const AArcFile: WideString): WideString;
+var
+  SlashPos: Integer;
+begin
+  SlashPos := Length(AArcFile);
+  while (SlashPos > 0) and (AArcFile[SlashPos] <> '\') and
+        (AArcFile[SlashPos] <> '/') do
+    Dec(SlashPos);
+  Result := WideLowerCase(FarNameExt(Copy(AArcFile, SlashPos + 1, MaxInt)));
+end;
+
+// Путь в архиве из того, что ввели: '/' -> '\', без '\' в конце; '\' в
+// начале - от корня архива, иначе - от папки AArcDir. '' - нельзя (пусто,
+// '.' или '..' в пути)
+function FarArcNewPath(const AArcDir, AText: WideString): WideString;
+var
+  Text, Part: WideString;
+  CharIndex, PartStart: Integer;
+  FromRoot: Boolean;
+begin
+  Result := '';
+  Text := FarTrimW(AText);
+  for CharIndex := 1 to Length(Text) do
+    if Text[CharIndex] = '/' then
+      Text[CharIndex] := '\';
+  FromRoot := (Text <> '') and (Text[1] = '\');
+  while (Text <> '') and (Text[1] = '\') do
+    Delete(Text, 1, 1);
+  while (Text <> '') and (Text[Length(Text)] = '\') do
+    SetLength(Text, Length(Text) - 1);
+  if Text = '' then
+    Exit;
+  // Части пути: пустые, '.' и '..' - нельзя
+  PartStart := 1;
+  for CharIndex := 1 to Length(Text) + 1 do
+    if (CharIndex > Length(Text)) or (Text[CharIndex] = '\') then
+    begin
+      Part := FarTrimW(Copy(Text, PartStart, CharIndex - PartStart));
+      if (Part = '') or (Part = '.') or (Part = '..') then
+        Exit;
+      PartStart := CharIndex + 1;
+    end;
+  if FromRoot or (AArcDir = '') then
+    Result := Text
+  else
+    Result := AArcDir + '\' + Text;
+end;
+
+// Есть ли в архиве запись APath или записи в папке APath
+function FarArcPathExists(const AEntries: TFarArcEntries;
+  const APath: WideString): Boolean;
+var
+  EntryIndex: Integer;
+begin
+  Result := True;
+  for EntryIndex := 0 to High(AEntries) do
+    if (AEntries[EntryIndex].Path = APath) or
+       (Copy(AEntries[EntryIndex].Path, 1, Length(APath) + 1) =
+        APath + '\') then
+      Exit;
+  Result := False;
+end;
+
+// Папки, в которой стоит панель, в архиве больше нет (удалили,
+// переименовали) - выше, до той, что есть
+procedure FarArcFixDir(APanel: TFarPanel);
+var
+  SlashPos: Integer;
+begin
+  while (APanel.FArcDir <> '') and
+        not FarArcPathExists(APanel.FArcEntries, APanel.FArcDir) do
+  begin
+    SlashPos := Length(APanel.FArcDir);
+    while (SlashPos > 0) and (APanel.FArcDir[SlashPos] <> '\') do
+      Dec(SlashPos);
+    if SlashPos > 0 then
+      APanel.FArcDir := Copy(APanel.FArcDir, 1, SlashPos - 1)
+    else
+      APanel.FArcDir := '';
+  end;
+end;
+
+{$IFNDEF UNIX}
+function FarCreateHardLink(ANewName, AExisting: PWideChar;
+  ASecurity: Pointer): BOOL; stdcall;
+  external 'kernel32.dll' name 'CreateHardLinkW';
+{$ENDIF}
+
+// Заготовка для упаковки: ASource (файл или папка со всем содержимым) под
+// именем ADest. Папки создаются, файлы - жёсткой ссылкой (тот же диск; не
+// для файлов только для чтения, скрытых и системных: удаление заготовки
+// сняло бы этот атрибут и у самого файла), иначе - копией. False - не
+// вышло (код - GetLastError)
+function FarStageItem(const ASource, ADest: WideString): Boolean;
+var
+  Attr: DWORD;
+  FindHandle: THandle;
+  FindData: TFarFindData;
+  FoundName: WideString;
+begin
+  Result := False;
+  Attr := FarGetAttributes(PWideChar(ASource));
+  if Attr = FarInvalidAttr then
+    Exit;
+  if Attr and FILE_ATTRIBUTE_DIRECTORY <> 0 then
+  begin
+    if not FarForceDirs(ADest) then
+      Exit;
+    Result := True;
+    // Ссылка на папку (junction) - пустой папкой, без обхода
+    if Attr and $400 <> 0 then
+      Exit;
+    FindHandle := FarFindFirst(PWideChar(ASource + FarSep + '*'), FindData);
+    if FindHandle = INVALID_HANDLE_VALUE then
+      Exit;
+    try
+      repeat
+        FoundName := PWideChar(@FindData.cFileName[0]);
+        if (FoundName <> '.') and (FoundName <> '..') then
+          if not FarStageItem(ASource + FarSep + FoundName,
+             ADest + FarSep + FoundName) then
+          begin
+            Result := False;
+            Exit;
+          end;
+      until not FarFindNext(FindHandle, FindData);
+    finally
+      Windows.FindClose(FindHandle);
+    end;
+    Exit;
+  end;
+{$IFNDEF UNIX}
+  if (Attr and (FILE_ATTRIBUTE_READONLY or FILE_ATTRIBUTE_HIDDEN or
+     FILE_ATTRIBUTE_SYSTEM) = 0) and
+     FarCreateHardLink(PWideChar(ADest), PWideChar(ASource), nil) then
+  begin
+    Result := True;
+    Exit;
+  end;
+{$ENDIF}
+  Result := CopyFileW(PWideChar(ASource), PWideChar(ADest), True);
+end;
+
+// Можно ли менять архив панели (иначе - причина в строку состояния)
+function TFarView.ArcCanChange(APanel: TFarPanel): Boolean;
+var
+  Ext: WideString;
+begin
+  Result := False;
+  if not APanel.IsArchive then
+    Exit;
+  if Length(APanel.FArcLevels) > 0 then
+  begin
+    Status(FarProduct + ': архив внутри архива - только просмотр и ' +
+      'распаковка');
+    Exit;
+  end;
+  Ext := FarArcFileExt(APanel.FArcFile);
+  if (Ext = '') or
+     (FarPosText(' ' + Ext + ' ', WideString(FarArcUpdExts)) = 0) then
+  begin
+    Status(FarProduct + ': архив ' + UpperCase(string(Ext)) + ' 7-Zip ' +
+      'только читает - менять можно 7z, zip, tar, wim');
+    Exit;
+  end;
+  if FArcProc <> nil then
+  begin
+    Status(FarProduct + ': идёт работа с архивом - подождите');
+    Exit;
+  end;
+  Result := True;
+end;
+
+// Своя папка во временной папке Windows: %TEMP%\unIDE_far\<APrefix><метка>\;
+// '' - временной папки нет (сообщение - в строку состояния)
+function TFarView.ArcJobTempDir(const APrefix: WideString): WideString;
+var
+  TempBuffer: array[0..MAX_PATH] of WideChar;
+  TempLen: DWORD;
+begin
+  Result := '';
+  TempLen := FarGetTempPath(MAX_PATH + 1, TempBuffer);
+  if (TempLen = 0) or (TempLen > MAX_PATH) then
+  begin
+    Status(FarProduct + ': нет временной папки Windows');
+    Exit;
+  end;
+  Result := FarWithSlash(PWideChar(@TempBuffer[0])) + FarArcTempDir +
+    FarSep + APrefix + IntToHex(GetTickCount, 8) + FarSep;
+end;
+
+procedure TFarView.ArcCleanupStage;
+begin
+  if FArcJobStage = '' then
+    Exit;
+  FarDeleteTree(FArcJobStage);
+  FArcJobStage := '';
+end;
+
+// Перечитать архив панели APanelIndex (после изменения): курсор - на AFocus
+// ('' - на прежний файл); итог (FArcJobReport) - в строку состояния после
+procedure TFarView.ArcReread(APanelIndex: Integer; const AFocus: WideString);
+var
+  Panel: TFarPanel;
+  FocusName: WideString;
+begin
+  FocusName := AFocus;
+  Panel := FPanels[APanelIndex];
+  FArcAction := aaList;
+  FArcJobReread := True;
+  FArcJobNested := False;
+  FArcJobPanel := APanelIndex;
+  FArcJobFile := Panel.FArcFile;
+  FArcJobTitle := Panel.FArcTitle;
+  FArcJobStart := Panel.DisplayPath;
+  FArcJobPassword := Panel.FArcPassword;
+  FArcJobFocus := FocusName;
+  FArcJobTemp := '';
+  FArcJobStage := '';
+  ArcRun;
+end;
+
+// 7z.exe a / d / rn закончил: заготовку и список - убрать, F6 в архив -
+// удалить перенесённое, архив - перечитать (в той панели, где он открыт)
+procedure TFarView.ArcChangeDone(AAction: TFarArcAction; AExitCode: DWORD;
+  const AOutput: WideString);
+var
+  PanelIndex, ArcPanel, NameIndex, ItemIndex, FailCount: Integer;
+  ItemPath: WideString;
+  Attr: DWORD;
+  Source: TFarPanel;
+
+  function ShowsArchive(AIndex: Integer): Boolean;
+  begin
+    Result := (AIndex >= 0) and (AIndex <= 1) and FPanels[AIndex].IsArchive and
+      (Length(FPanels[AIndex].FArcLevels) = 0) and
+      FarSameName(FPanels[AIndex].FArcFile, FArcJobFile);
+  end;
+
+begin
+  ArcCleanupTemp;
+  ArcCleanupStage;
+  if AExitCode >= 2 then
+  begin
+    // Ошибка: архив 7-Zip не меняет (пишет новый рядом и подменяет в конце)
+    ArcError(AOutput);
+    FArcJobReport := '';
+  end
+  else
+  begin
+    if AExitCode = 1 then
+    begin
+      ArcError(AOutput);
+      FArcJobReport := FArcJobReport + ' (есть предупреждения - см. вывод ' +
+        'Ctrl+O)';
+    end;
+    if AAction = aaPut then
+    begin
+      // Из какой панели добавляли: упакованное - без выделения; F6 -
+      // удалить с диска (только если 7-Zip закончил без предупреждений)
+      FailCount := 0;
+      if FArcJobMoveIn and (AExitCode = 0) then
+        for NameIndex := 0 to High(FArcJobSources) do
+        begin
+          ItemPath := FArcJobMoveFrom + FArcJobSources[NameIndex];
+          Attr := FarGetAttributes(PWideChar(ItemPath));
+          if Attr = FarInvalidAttr then
+            Continue;
+          if Attr and FILE_ATTRIBUTE_DIRECTORY <> 0 then
+            FarDeleteTree(ItemPath)
+          else
+          begin
+            if Attr and FILE_ATTRIBUTE_READONLY <> 0 then
+              SetFileAttributesW(PWideChar(ItemPath),
+                Attr and not FILE_ATTRIBUTE_READONLY);
+            FarDeleteFile(PWideChar(ItemPath));
+          end;
+          if FarGetAttributes(PWideChar(ItemPath)) <> FarInvalidAttr then
+            Inc(FailCount);
+        end
+      else if FArcJobMoveIn then
+        FArcJobReport := FArcJobReport + '; с диска ничего не удалено';
+      if FailCount > 0 then
+        FArcJobReport := FArcJobReport + '; не удалено с диска: ' +
+          IntToStr(FailCount);
+      if (FArcJobSourcePanel >= 0) and (FArcJobSourcePanel <= 1) then
+      begin
+        Source := FPanels[FArcJobSourcePanel];
+        if not Source.IsArchive and not Source.IsFtp and
+           FarSameName(Source.Path, FArcJobMoveFrom) then
+        begin
+          if FArcJobMoveIn then
+            Source.Reread
+          else
+            for NameIndex := 0 to High(FArcJobSources) do
+            begin
+              ItemIndex := Source.IndexOfName(FArcJobSources[NameIndex]);
+              if ItemIndex >= 0 then
+                Source.SetSelected(ItemIndex, False);
+            end;
+          EnsureVisible(Source);
+        end;
+      end;
+    end
+    else if AAction = aaDelete then
+    begin
+      // Удалили выделенное - выделение в панели архива снимается
+      if ShowsArchive(FArcJobArcPanel) then
+        for ItemIndex := 0 to FPanels[FArcJobArcPanel].Count - 1 do
+          FPanels[FArcJobArcPanel].FItems[ItemIndex].Selected := False;
+    end;
+  end;
+  // Архив - перечитать там, где он открыт
+  ArcPanel := -1;
+  if ShowsArchive(FArcJobArcPanel) then
+    ArcPanel := FArcJobArcPanel
+  else
+    for PanelIndex := 0 to 1 do
+      if ShowsArchive(PanelIndex) then
+      begin
+        ArcPanel := PanelIndex;
+        Break;
+      end;
+  if ArcPanel < 0 then
+  begin
+    if FArcJobReport <> '' then
+      Status(FArcJobReport);
+    FArcJobReport := '';
+    Invalidate;
+    Exit;
+  end;
+  // Пароль, введённый по запросу, - архиву панели
+  if (FArcJobPassword <> '') and (FPanels[ArcPanel].FArcPassword = '') then
+    FPanels[ArcPanel].FArcPassword := FArcJobPassword;
+  ArcReread(ArcPanel, FArcJobFocus);
+end;
+
+// F5 / F6 в архив другой панели: окно в стиле FAR (что, куда, что
+// заменится)
+procedure TFarView.StartArcPut(AMove: Boolean);
+var
+  Target: TFarPanel;
+  Names: TFarNames;
+  Lines: TFarNames;
+  Subject: WideString;
+  NameIndex, ReplaceCount: Integer;
+begin
+  Target := FPanels[1 - FActive];
+  if ActivePanel.IsFtp or ActivePanel.IsArchive or (ActivePanel.Path = '') then
+  begin
+    Status(FarProduct + ': в архив - только из обычной папки');
+    Exit;
+  end;
+  if not ArcCanChange(Target) then
+    Exit;
+  Names := CollectNames(False);
+  if Length(Names) = 0 then
+    Exit;
+  // Сам архив (или папку с ним) - в него же нельзя
+  for NameIndex := 0 to High(Names) do
+    if FarSameName(ActivePanel.Path + Names[NameIndex], Target.FArcFile) or
+       FarSameName(Copy(Target.FArcFile, 1, Length(ActivePanel.Path +
+         Names[NameIndex]) + 1), ActivePanel.Path + Names[NameIndex] +
+         FarSep) then
+    begin
+      Status(FarProduct + ': архив нельзя добавить в него самого');
+      Exit;
+    end;
+  ReplaceCount := 0;
+  for NameIndex := 0 to High(Names) do
+    if Target.IndexOfName(Names[NameIndex]) >= 0 then
+      Inc(ReplaceCount);
+  FDlgNames := Names;
+  FDlgArcMove := AMove;
+  if Length(Names) = 1 then
+    Subject := '"' + FarFitName(Names[0], 40) + '"'
+  else
+    Subject := IntToStr(Length(Names)) + ' items';
+  SetLength(Lines, 2);
+  if AMove then
+    Lines[0] := 'Move ' + Subject + ' to the archive'
+  else
+    Lines[0] := 'Add ' + Subject + ' to the archive';
+  Lines[1] := FarFitPath(Target.DisplayPath, 60);
+  if ReplaceCount > 0 then
+  begin
+    SetLength(Lines, 3);
+    if Length(Names) = 1 then
+      Lines[2] := 'It is already in the archive and will be replaced'
+    else
+      Lines[2] := 'Already in the archive (will be replaced): ' +
+        IntToStr(ReplaceCount);
+  end;
+  if AMove then
+    DlgOpen(fdArcPut, FarDlgTitleMove, Lines, True, ReplaceCount > 0, False,
+      '', ['Move', 'Cancel'])
+  else
+    DlgOpen(fdArcPut, FarDlgTitleCopy, Lines, True, ReplaceCount > 0, False,
+      '', ['Add', 'Cancel']);
+end;
+
+// [ Add ] / [ Move ]: заготовка (если не в корень архива) и 7z.exe a
+procedure TFarView.DoArcPut;
+var
+  Source, Target: TFarPanel;
+  Names: TFarNames;
+  Prefix, SourceDir, StageRoot, StageDir, ListTemp: WideString;
+  NameIndex: Integer;
+  MoveIn: Boolean;
+begin
+  Source := ActivePanel;
+  Target := FPanels[1 - FActive];
+  Names := FDlgNames;
+  MoveIn := FDlgArcMove;
+  FDlgNames := nil;
+  FDlgArcMove := False;
+  if (Length(Names) = 0) or Source.IsArchive or Source.IsFtp or
+     not ArcCanChange(Target) then
+    Exit;
+  SourceDir := Source.Path;
+  ListTemp := ArcJobTempDir('job_');
+  if ListTemp = '' then
+    Exit;
+  Prefix := Target.FArcDir;
+  StageRoot := '';
+  if Prefix <> '' then
+  begin
+    // Заготовка - рядом с файлами (тот же диск: жёсткие ссылки); папку не
+    // создать (только чтение) - во временной папке Windows, копиями
+    StageRoot := SourceDir + '~unIDE_7z_' + IntToHex(GetTickCount, 8) +
+      FarSep;
+    StageDir := StageRoot + FarArcToDisk(Prefix) + FarSep;
+    if not FarForceDirs(StageDir) then
+    begin
+      FarDeleteTree(StageRoot);
+      StageRoot := ArcJobTempDir('stage_');
+      StageDir := StageRoot + FarArcToDisk(Prefix) + FarSep;
+      if (StageRoot = '') or not FarForceDirs(StageDir) then
+      begin
+        Status(FarProduct + ': папку для упаковки не создать: ' +
+          SysErrorMessage(GetLastError));
+        if StageRoot <> '' then
+          FarDeleteTree(StageRoot);
+        Exit;
+      end;
+    end;
+    for NameIndex := 0 to High(Names) do
+      if not FarStageItem(SourceDir + Names[NameIndex],
+         StageDir + Names[NameIndex]) then
+      begin
+        Status(FarProduct + ': не подготовить к упаковке ' +
+          string(Names[NameIndex]) + ': ' + SysErrorMessage(GetLastError));
+        FarDeleteTree(StageRoot);
+        Exit;
+      end;
+  end;
+  FArcAction := aaPut;
+  FArcJobPanel := 1 - FActive;
+  FArcJobArcPanel := 1 - FActive;
+  FArcJobSourcePanel := FActive;
+  FArcJobFile := Target.FArcFile;
+  FArcJobStart := Target.DisplayPath;
+  FArcJobPassword := Target.FArcPassword;
+  // Имена списка: с заготовкой - путь в архиве от её корня, иначе - имена
+  // в папке панели
+  FArcJobPrefix := Prefix;
+  FArcJobNames := Names;
+  FArcJobSources := Names;
+  FArcJobMoveFrom := SourceDir;
+  FArcJobMoveIn := MoveIn;
+  if StageRoot <> '' then
+    FArcJobWorkDir := StageRoot
+  else
+    FArcJobWorkDir := SourceDir;
+  FArcJobStage := StageRoot;
+  FArcJobTemp := ListTemp;
+  FArcJobFocus := Names[0];
+  if MoveIn then
+    FArcJobReport := FarProduct + ': перенесено в архив: ' +
+      IntToStr(Length(Names))
+  else
+    FArcJobReport := FarProduct + ': добавлено в архив: ' +
+      IntToStr(Length(Names));
+  ArcRun;
+end;
+
+// F8 / Shift+Del в архиве: окно Delete, как в FAR
+procedure TFarView.StartArcDelete(ACurrentOnly: Boolean);
+var
+  Panel: TFarPanel;
+  Names, Lines: TFarNames;
+  ItemIndex: Integer;
+begin
+  Panel := ActivePanel;
+  if not ArcCanChange(Panel) then
+    Exit;
+  Names := CollectNames(ACurrentOnly);
+  if Length(Names) = 0 then
+    Exit;
+  FDlgNames := Names;
+  if Length(Names) = 1 then
+  begin
+    SetLength(Lines, 4);
+    Lines[0] := 'Do you wish to delete';
+    ItemIndex := Panel.IndexOfName(Names[0]);
+    if (ItemIndex >= 0) and Panel.FItems[ItemIndex].IsDir then
+      Lines[1] := 'the folder'
+    else
+      Lines[1] := 'the file';
+    Lines[2] := FarFitName(Names[0], 60);
+    Lines[3] := 'from the archive';
+  end
+  else
+  begin
+    SetLength(Lines, 3);
+    Lines[0] := 'Do you wish to delete';
+    Lines[1] := IntToStr(Length(Names)) + ' items';
+    Lines[2] := 'from the archive';
+  end;
+  DlgOpen(fdArcDelete, 'Delete', Lines, True, True, False, '',
+    ['Delete', 'Cancel']);
+end;
+
+procedure TFarView.DoArcDelete;
+var
+  Panel: TFarPanel;
+  Names: TFarNames;
+begin
+  Panel := ActivePanel;
+  Names := FDlgNames;
+  FDlgNames := nil;
+  if (Length(Names) = 0) or not ArcCanChange(Panel) then
+    Exit;
+  ArcDeleteNames(FActive, Panel.FArcFile, Panel.FArcDir, Panel.FArcPassword,
+    Names);
+end;
+
+// Удалить из архива AArcFile имена ANames папки APrefix (7z.exe d); курсор
+// потом - на первый оставшийся после удалённого
+procedure TFarView.ArcDeleteNames(APanelIndex: Integer; const AArcFile,
+  APrefix, APassword: WideString; const ANames: TFarNames);
+var
+  Panel: TFarPanel;
+  TempDir, FocusName: WideString;
+  ItemIndex, NameIndex: Integer;
+  Deleted: Boolean;
+begin
+  if FArcProc <> nil then
+  begin
+    Status(FarProduct + ': идёт работа с архивом - подождите');
+    Exit;
+  end;
+  TempDir := ArcJobTempDir('job_');
+  if TempDir = '' then
+    Exit;
+  Panel := FPanels[APanelIndex];
+  FocusName := '';
+  if Panel.IsArchive and (Panel.FArcDir = APrefix) and
+     FarSameName(Panel.FArcFile, AArcFile) and (Panel.Cursor >= 0) then
+    for ItemIndex := Panel.Cursor to Panel.Count - 1 do
+    begin
+      if Panel.FItems[ItemIndex].IsUp then
+        Continue;
+      Deleted := False;
+      for NameIndex := 0 to High(ANames) do
+        if Panel.FItems[ItemIndex].Name = ANames[NameIndex] then
+          Deleted := True;
+      if not Deleted then
+      begin
+        FocusName := Panel.FItems[ItemIndex].Name;
+        Break;
+      end;
+    end;
+  FArcAction := aaDelete;
+  FArcJobPanel := APanelIndex;
+  FArcJobArcPanel := APanelIndex;
+  FArcJobSourcePanel := -1;
+  FArcJobFile := AArcFile;
+  FArcJobStart := Panel.DisplayPath;
+  FArcJobPrefix := APrefix;
+  FArcJobNames := ANames;
+  FArcJobSources := nil;
+  FArcJobMoveFrom := '';
+  FArcJobMoveIn := False;
+  FArcJobPassword := APassword;
+  FArcJobWorkDir := '';
+  FArcJobStage := '';
+  FArcJobTemp := TempDir;
+  FArcJobFocus := FocusName;
+  FArcJobReport := FarProduct + ': удалено из архива: ' +
+    IntToStr(Length(ANames));
+  ArcRun;
+end;
+
+// Shift+F6 в архиве: новое имя файла или папки под курсором
+procedure TFarView.StartArcRename;
+var
+  Panel: TFarPanel;
+  Name: WideString;
+begin
+  Panel := ActivePanel;
+  if not ArcCanChange(Panel) then
+    Exit;
+  if (Panel.Cursor < 0) or (Panel.Cursor >= Panel.Count) or
+     Panel.FItems[Panel.Cursor].IsUp then
+    Exit;
+  Name := Panel.FItems[Panel.Cursor].Name;
+  SetLength(FDlgNames, 1);
+  FDlgNames[0] := Name;
+  DlgOpen(fdArcRename, 'Rename', ['Rename "' + FarFitName(Name, 40) +
+    '" to:'], False, False, True, Name, ['Rename', 'Cancel']);
+end;
+
+procedure TFarView.DoArcRename(const ANewName: WideString);
+var
+  Panel: TFarPanel;
+  OldPath, NewPath, FocusName, TempDir: WideString;
+  SlashPos: Integer;
+begin
+  Panel := ActivePanel;
+  if (Length(FDlgNames) = 0) or not ArcCanChange(Panel) then
+    Exit;
+  OldPath := Panel.ArcInnerPath(FDlgNames[0]);
+  FDlgNames := nil;
+  NewPath := FarArcNewPath(Panel.FArcDir, ANewName);
+  if NewPath = '' then
+  begin
+    Status(FarProduct + ': такое имя не подходит');
+    Exit;
+  end;
+  if NewPath = OldPath then
+    Exit;
+  if Copy(NewPath, 1, Length(OldPath) + 1) = OldPath + '\' then
+  begin
+    Status(FarProduct + ': папку нельзя перенести внутрь неё самой');
+    Exit;
+  end;
+  // Другой регистр того же имени - можно; другое имя, которое уже есть, -
+  // нет (7-Zip сделал бы две записи с одним путём)
+  if (WideLowerCase(NewPath) <> WideLowerCase(OldPath)) and
+     FarArcPathExists(Panel.FArcEntries, NewPath) then
+  begin
+    Status(FarProduct + ': в архиве уже есть ' + string(NewPath));
+    Exit;
+  end;
+  TempDir := ArcJobTempDir('job_');
+  if TempDir = '' then
+    Exit;
+  // Курсор - на новое имя, если оно в той же папке
+  FocusName := '';
+  SlashPos := Length(NewPath);
+  while (SlashPos > 0) and (NewPath[SlashPos] <> '\') do
+    Dec(SlashPos);
+  if Copy(NewPath, 1, SlashPos - 1) = Panel.FArcDir then
+    FocusName := Copy(NewPath, SlashPos + 1, MaxInt);
+  FArcAction := aaRename;
+  FArcJobPanel := FActive;
+  FArcJobArcPanel := FActive;
+  FArcJobSourcePanel := -1;
+  FArcJobFile := Panel.FArcFile;
+  FArcJobStart := Panel.DisplayPath;
+  FArcJobPrefix := '';
+  SetLength(FArcJobNames, 1);
+  FArcJobNames[0] := OldPath;
+  FArcJobNewName := NewPath;
+  FArcJobSources := nil;
+  FArcJobMoveFrom := '';
+  FArcJobMoveIn := False;
+  FArcJobPassword := Panel.FArcPassword;
+  FArcJobWorkDir := '';
+  FArcJobStage := '';
+  FArcJobTemp := TempDir;
+  FArcJobFocus := FocusName;
+  FArcJobReport := FarProduct + ': переименовано в ' + string(NewPath);
+  ArcRun;
+end;
+
+// F7 в архиве: пустая папка (заготовка во временной папке - 7z.exe a)
+procedure TFarView.ArcMkDir(const AName: WideString);
+var
+  Panel: TFarPanel;
+  NewPath, ListTemp, StageRoot, FocusName: WideString;
+  SlashPos: Integer;
+begin
+  Panel := ActivePanel;
+  if not ArcCanChange(Panel) then
+    Exit;
+  NewPath := FarArcNewPath(Panel.FArcDir, AName);
+  if NewPath = '' then
+  begin
+    Status(FarProduct + ': такое имя папки не подходит');
+    Exit;
+  end;
+  if FarArcPathExists(Panel.FArcEntries, NewPath) then
+  begin
+    Status(FarProduct + ': в архиве уже есть ' + string(NewPath));
+    Exit;
+  end;
+  ListTemp := ArcJobTempDir('job_');
+  StageRoot := ArcJobTempDir('stage_');
+  if (ListTemp = '') or (StageRoot = '') then
+    Exit;
+  if not FarForceDirs(StageRoot + FarArcToDisk(NewPath)) then
+  begin
+    Status(FarProduct + ': папку не создать: ' + SysErrorMessage(GetLastError));
+    FarDeleteTree(StageRoot);
+    Exit;
+  end;
+  // Курсор - на первую новую папку в текущей
+  FocusName := Copy(NewPath, Length(Panel.FArcDir) + 1, MaxInt);
+  if (FocusName <> '') and (FocusName[1] = '\') then
+    Delete(FocusName, 1, 1);
+  SlashPos := 1;
+  while (SlashPos <= Length(FocusName)) and (FocusName[SlashPos] <> '\') do
+    Inc(SlashPos);
+  FocusName := Copy(FocusName, 1, SlashPos - 1);
+  FArcAction := aaPut;
+  FArcJobPanel := FActive;
+  FArcJobArcPanel := FActive;
+  FArcJobSourcePanel := -1;
+  FArcJobFile := Panel.FArcFile;
+  FArcJobStart := Panel.DisplayPath;
+  FArcJobPrefix := '';
+  SetLength(FArcJobNames, 1);
+  FArcJobNames[0] := NewPath;
+  FArcJobSources := nil;
+  FArcJobMoveFrom := '';
+  FArcJobMoveIn := False;
+  FArcJobPassword := Panel.FArcPassword;
+  FArcJobWorkDir := StageRoot;
+  FArcJobStage := StageRoot;
+  FArcJobTemp := ListTemp;
+  FArcJobFocus := FocusName;
+  FArcJobReport := FarProduct + ': папка создана: ' + string(NewPath);
+  ArcRun;
+end;
+
+// Записан (F2) файл, открытый F4 из архива: обратно в архив (7z.exe a из
+// корня его временной папки - путь в архиве тот же)
+procedure TFarView.ArcUploadEdited;
+var
+  ListTemp, FocusName: WideString;
+  PanelIndex, SlashPos: Integer;
+begin
+  if FArcProc <> nil then
+  begin
+    Status(FarProduct + ': идёт работа с архивом - файл записан только ' +
+      'здесь (' + string(FEditArcTemp) + '), запишите ещё раз (F2) позже');
+    Exit;
+  end;
+  if not FarFileExists(FEditArcFile) then
+  begin
+    Status(FarProduct + ': архива ' + string(FEditArcFile) + ' больше нет - ' +
+      'файл записан только здесь: ' + string(FEditArcTemp));
+    Exit;
+  end;
+  ListTemp := ArcJobTempDir('job_');
+  if ListTemp = '' then
+    Exit;
+  FArcJobArcPanel := -1;
+  for PanelIndex := 0 to 1 do
+    if FPanels[PanelIndex].IsArchive and
+       (Length(FPanels[PanelIndex].FArcLevels) = 0) and
+       FarSameName(FPanels[PanelIndex].FArcFile, FEditArcFile) then
+      FArcJobArcPanel := PanelIndex;
+  SlashPos := Length(FEditArcInner);
+  while (SlashPos > 0) and (FEditArcInner[SlashPos] <> '\') do
+    Dec(SlashPos);
+  FocusName := Copy(FEditArcInner, SlashPos + 1, MaxInt);
+  FArcAction := aaPut;
+  if FArcJobArcPanel >= 0 then
+    FArcJobPanel := FArcJobArcPanel
+  else
+    FArcJobPanel := FActive;
+  FArcJobSourcePanel := -1;
+  FArcJobFile := FEditArcFile;
+  FArcJobStart := '';
+  FArcJobPrefix := '';
+  SetLength(FArcJobNames, 1);
+  FArcJobNames[0] := FEditArcInner;
+  FArcJobSources := nil;
+  FArcJobMoveFrom := '';
+  FArcJobMoveIn := False;
+  FArcJobPassword := FEditArcPassword;
+  FArcJobWorkDir := FEditArcRoot;
+  FArcJobStage := '';
+  FArcJobTemp := ListTemp;
+  FArcJobFocus := FocusName;
+  FArcJobReport := FarProduct + ': записан в архив: ' + string(FEditArcInner);
+  ArcRun;
 end;
 
 // ---------------------------------------------------------------------------
@@ -14503,7 +15491,7 @@ end;
 // на место или открытие файла; нужен пароль - спросить и повторить
 procedure TFarView.ArcDone(AExitCode: DWORD);
 var
-  Output, SourceDir, OpenPath: WideString;
+  Output, SourceDir, OpenPath, TempRoot: WideString;
   NeedPassword: Boolean;
   NameIndex: Integer;
   Action: TFarArcAction;
@@ -14556,13 +15544,44 @@ begin
           OpenPath := SourceDir + FArcJobNames[0];
           if FPanels[FArcJobPanel].DisplayPath = FArcJobStart then
             FPanels[FArcJobPanel].FArcPassword := FArcJobPassword;
-          if IsArchiveName(FArcJobNames[0]) or FArcJobForce then
-            OpenArchive(FArcJobPanel, OpenPath,
-              FPanels[FArcJobPanel].DisplayPath + FarSep + FArcJobNames[0], True,
-              '')
-          else
-            ShellOpen(OpenPath, SourceDir);
+          TempRoot := FArcJobTemp;
           FArcJobTemp := '';
+          case FArcJobOpenMode of
+            1:
+              OpenViewer(OpenPath);
+            2:
+              begin
+                OpenEditor(OpenPath);
+                // Редактор открыл файл: запись (F2) - обратно в архив,
+                // если архив можно менять
+                if (FEditor <> nil) and
+                   FarSameName(FEditor.FileName, OpenPath) then
+                begin
+                  if (FPanels[FArcJobPanel].DisplayPath = FArcJobStart) and
+                     ArcCanChange(FPanels[FArcJobPanel]) then
+                  begin
+                    FEditArcTemp := OpenPath;
+                    FEditArcRoot := TempRoot;
+                    if FArcJobPrefix <> '' then
+                      FEditArcInner := FArcJobPrefix + '\' + FArcJobNames[0]
+                    else
+                      FEditArcInner := FArcJobNames[0];
+                    FEditArcFile := FArcJobFile;
+                    FEditArcPassword := FArcJobPassword;
+                  end
+                  else
+                    Status(FarProduct + ': этот архив не меняется - запись ' +
+                      '(F2) останется во временной папке');
+                end;
+              end;
+          else
+            if IsArchiveName(FArcJobNames[0]) or FArcJobForce then
+              OpenArchive(FArcJobPanel, OpenPath,
+                FPanels[FArcJobPanel].DisplayPath + FarSep + FArcJobNames[0],
+                True, '')
+            else
+              ShellOpen(OpenPath, SourceDir);
+          end;
           Exit;
         end;
         if FPanels[FArcJobPanel].DisplayPath = FArcJobStart then
@@ -14584,6 +15603,14 @@ begin
         FCopyArcDest := FarWithSlash(FArcJobDest);
         FCopyArcCount := Length(FArcJobNames);
         FCopyArcClean := AExitCode = 0;
+        // F6 из архива: после переноса на место - удалить из архива
+        FCopyArcMoveOut := FArcJobMoveOut;
+        FCopyArcPanel := FArcJobPanel;
+        FCopyArcFile := FArcJobFile;
+        FCopyArcPrefix := FArcJobPrefix;
+        FCopyArcNames := FArcJobNames;
+        FCopyArcPassword := FArcJobPassword;
+        FArcJobMoveOut := False;
         FArcJobTemp := '';
         for NameIndex := 0 to High(FArcJobNames) do
           CopyPlan(SourceDir + FArcJobNames[NameIndex],
@@ -14593,6 +15620,8 @@ begin
       end;
     aaAdd:
       ArcAddDone(AExitCode, Output);
+    aaPut, aaDelete, aaRename:
+      ArcChangeDone(Action, AExitCode, Output);
   end;
 end;
 
@@ -14668,19 +15697,57 @@ end;
 procedure TFarView.ArcApplyList(const AOutput: WideString);
 var
   Entries: TFarArcEntries;
-  Panel: TFarPanel;
-  Level: Integer;
+  Panel, Other: TFarPanel;
+  Level, PanelIndex: Integer;
+  FocusName: WideString;
 begin
   Panel := FPanels[FArcJobPanel];
   // Панель за это время ушла в другую папку - не трогаем
+  // (перечитывание после изменения - только итог в строку состояния)
   if Panel.DisplayPath <> FArcJobStart then
   begin
-    Status(FarProduct + ': панель уже в другой папке - архив не открыт');
+    if FArcJobReread and (FArcJobReport <> '') then
+      Status(FArcJobReport)
+    else if not FArcJobReread then
+      Status(FarProduct + ': панель уже в другой папке - архив не открыт');
+    FArcJobReread := False;
+    FArcJobReport := '';
     Exit;
   end;
   if not FarParseSlt(AOutput, Entries) then
   begin
+    FArcJobReread := False;
+    FArcJobReport := '';
     ArcError(AOutput);
+    Exit;
+  end;
+  // Перечитали открытый архив (после изменения): папка в нём и вложенность
+  // остаются; другая панель с тем же архивом - тоже
+  if FArcJobReread then
+  begin
+    FArcJobReread := False;
+    for PanelIndex := 0 to 1 do
+    begin
+      Other := FPanels[PanelIndex];
+      if not Other.IsArchive or (Length(Other.FArcLevels) > 0) or
+         not FarSameName(Other.FArcFile, FArcJobFile) then
+        Continue;
+      Other.FArcEntries := Entries;
+      FarArcFixDir(Other);
+      if PanelIndex = FArcJobPanel then
+        FocusName := FArcJobFocus
+      else
+        FocusName := '';
+      if (FocusName = '') and (Other.Cursor >= 0) and
+         (Other.Cursor < Other.Count) then
+        FocusName := Other.FItems[Other.Cursor].Name;
+      Other.BuildArcView(FocusName);
+      EnsureVisible(Other);
+    end;
+    if FArcJobReport <> '' then
+      Status(FArcJobReport);
+    FArcJobReport := '';
+    Invalidate;
     Exit;
   end;
   if FArcJobNested and Panel.IsArchive then
@@ -14760,8 +15827,6 @@ procedure TFarView.ArcOpenItem(ASeparate, AForceArchive: Boolean);
 var
   Panel: TFarPanel;
   Name: WideString;
-  TempBuffer: array[0..MAX_PATH] of WideChar;
-  TempLen: DWORD;
 begin
   Panel := ActivePanel;
   if (Panel.Count = 0) or (Panel.Cursor < 0) or
@@ -14786,38 +15851,52 @@ begin
     Invalidate;
     Exit;
   end;
+  ArcOpenFile(0, AForceArchive);
+end;
+
+// Файл под курсором в архиве - во временную папку %TEMP%\unIDE_far\<метка>\
+// (с путём из архива), потом по AMode: 0 - открыть (архив - вложенно),
+// 1 - просмотр (F3), 2 - редактор (F4)
+procedure TFarView.ArcOpenFile(AMode: Integer; AForceArchive: Boolean);
+var
+  Panel: TFarPanel;
+  TempDir: WideString;
+begin
+  Panel := ActivePanel;
+  if (Panel.Count = 0) or (Panel.Cursor < 0) or
+     (Panel.Cursor >= Panel.Count) or Panel.FItems[Panel.Cursor].IsDir then
+    Exit;
   if FArcProc <> nil then
   begin
     Status(FarProduct + ': идёт работа с архивом - подождите');
     Exit;
   end;
-  // Файл из архива - во временную папку %TEMP%\unIDE_far\<метка>\
-  TempLen := FarGetTempPath(MAX_PATH + 1, TempBuffer);
-  if (TempLen = 0) or (TempLen > MAX_PATH) then
-  begin
-    Status(FarProduct + ': нет временной папки Windows');
+  TempDir := ArcJobTempDir('');
+  if TempDir = '' then
     Exit;
-  end;
   FArcAction := aaOpenFile;
   FArcJobForce := AForceArchive;
+  FArcJobOpenMode := AMode;
   FArcJobPanel := FActive;
   FArcJobFile := Panel.FArcFile;
   FArcJobStart := Panel.DisplayPath;
   FArcJobPrefix := Panel.FArcDir;
   SetLength(FArcJobNames, 1);
-  FArcJobNames[0] := Name;
+  FArcJobNames[0] := Panel.FItems[Panel.Cursor].Name;
   FArcJobPassword := Panel.FArcPassword;
-  FArcJobTemp := FarWithSlash(PWideChar(@TempBuffer[0])) + FarArcTempDir +
-    FarSep + IntToHex(GetTickCount, 8) + FarSep;
+  FArcJobTemp := TempDir;
   ArcRun;
 end;
 
-// F5 из панели архива: окно «Extract to» с папкой другой панели
-procedure TFarView.StartArcExtract;
+// F5 из панели архива: окно «Extract to» с папкой другой панели; F6 (AMove)
+// - то же, после распаковки выбранное удаляется из архива
+procedure TFarView.StartArcExtract(AMove: Boolean);
 var
   Names: TFarNames;
   Subject: WideString;
 begin
+  if AMove and not ArcCanChange(ActivePanel) then
+    Exit;
   if FPanels[1 - FActive].IsArchive or FPanels[1 - FActive].IsFtp then
   begin
     Status(FarProduct + ': из архива - только в обычную папку');
@@ -14831,8 +15910,14 @@ begin
     Subject := '"' + Names[0] + '"'
   else
     Subject := IntToStr(Length(Names)) + ' items';
-  DlgOpen(fdArcExtract, 'Extract', ['Extract ' + Subject + ' to:'], False,
-    False, True, FPanels[1 - FActive].Path, ['Extract', 'Cancel']);
+  FDlgArcMove := AMove;
+  if AMove then
+    DlgOpen(fdArcExtract, 'Move', ['Extract ' + Subject + ' and delete ' +
+      'from the archive, to:'], False, False, True, FPanels[1 - FActive].Path,
+      ['Move', 'Cancel'])
+  else
+    DlgOpen(fdArcExtract, 'Extract', ['Extract ' + Subject + ' to:'], False,
+      False, True, FPanels[1 - FActive].Path, ['Extract', 'Cancel']);
 end;
 
 procedure TFarView.DoArcExtract(const ATarget: WideString);
@@ -14863,6 +15948,8 @@ begin
   FArcJobNames := FDlgNames;
   FArcJobDest := Target;
   FArcJobPassword := Panel.FArcPassword;
+  FArcJobMoveOut := FDlgArcMove;
+  FDlgArcMove := False;
   // Временная папка - в папке назначения: перенос оттуда - без копирования
   FArcJobTemp := Target + '~unIDE_7z_' + IntToHex(GetTickCount, 8) + FarSep;
   FDlgNames := nil;
@@ -16128,10 +17215,16 @@ begin
   FArcAddPercent := Percent;
   if FArcProgress <> nil then
     FArcProgress.SetPercent(Percent);
-  if FArcAction = aaAdd then
-    Verb := 'упаковка'
+  case FArcAction of
+    aaAdd, aaPut:
+      Verb := 'упаковка';
+    aaDelete:
+      Verb := 'удаление из архива';
+    aaRename:
+      Verb := 'переименование в архиве';
   else
     Verb := 'распаковка';
+  end;
   Status(FarProduct + ': ' + Verb + ' ' + IntToStr(Percent) + '% (Ctrl+Break - ' +
     'прервать)');
 end;
@@ -20057,7 +21150,8 @@ begin
     Result := FarHelpOptions
   else
     case FDlgKind of
-      fdArcExtract, fdPassword, fdSzOffer, fdSzProgress, fdSzFail, fdArcAdd:
+      fdArcExtract, fdPassword, fdSzOffer, fdSzProgress, fdSzFail, fdArcAdd,
+      fdArcPut, fdArcDelete, fdArcRename:
         Result := FarHelpArchives;
       fdFind:
         Result := FarHelpFind;
@@ -21276,6 +22370,22 @@ begin
         FPanels[PanelIndex].Reread;
         EnsureVisible(FPanels[PanelIndex]);
       end;
+    // F6 из архива: всё распаковано и перенесено без пропусков - удалить
+    // из архива; иначе архив не трогаем
+    if FCopyArcMoveOut then
+    begin
+      FCopyArcMoveOut := False;
+      if not Aborted and (SkipCount = 0) and ArcClean then
+      begin
+        ArcDeleteNames(FCopyArcPanel, FCopyArcFile, FCopyArcPrefix,
+          FCopyArcPassword, FCopyArcNames);
+        Invalidate;
+        Exit;
+      end;
+      Status(FarProduct + ': не всё перенесено - в архиве ничего не удалено');
+      Invalidate;
+      Exit;
+    end;
     Invalidate;
   end
   else
