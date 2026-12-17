@@ -15840,11 +15840,13 @@ end;
 
 // Имя готового проекта - по главному файлу (Balanset4A.dpr -> Balanset4A).
 // У сайта главный файл - index.html, у Rust - main.rs, у ReactOS -
-// configure.cmd: имя по папке.
+// configure.cmd, у проекта C / C++ - бывает Makefile: имя по папке.
 function TForm1.NewPrjNameFor(const ADir, AType, AMain: string): string;
 begin
+  // C / C++ с главным Makefile (Walker64: Makefile.unide) - тоже по папке
   if (CompareText(AType, 'WebSite') = 0) or (CompareText(AType, 'Rust') = 0) or
-     (CompareText(AType, RosProjectType) = 0) then
+     (CompareText(AType, RosProjectType) = 0) or
+     (MakeProjectType(AType) and MakeIsMakefileName(AMain)) then
     Result := ExtractFileName(ExcludeTrailingPathDelimiter(ADir))
   else
     Result := ChangeFileExt(ExtractFileName(AMain), '');
@@ -66871,6 +66873,15 @@ begin
   Result := True;
 end;
 
+// make --version отвечает 'GNU Make ...' (MAKE Borland из Delphi - нет)
+function MakeIsGnu(const AMake: string): Boolean;
+var
+  Output: string;
+begin
+  Result := (DevRunCapture(AMake, '--version', 20000, Output) = 0) and
+            (Pos('GNU MAKE', UpperCase(Output)) > 0);
+end;
+
 // make для сборки и папки для начала PATH (через ';'); не найден - пусто
 function TForm1.MakeToolOf(const ASettings: TMakeSettings;
                            var ABinDirs: string): string;
@@ -66899,8 +66910,19 @@ begin
     finally
       Bins.Free;
     end;
+    // make из PATH - только GNU make: Makefile проектов C / C++ написаны для
+    // него (?=, $(...), команды sh). Первым в PATH бывает MAKE Borland из
+    // Delphi 7 (Bin) - с ним сборка падает на первой строке; тогда make нет,
+    // и сборка предложит MinGW 32-bit (mingw32-make)
     if Result = '' then
+    begin
       Result := DevFindInPath('make');
+      if (Result <> '') and not MakeIsGnu(Result) then
+      begin
+        LogComp('make из PATH не GNU make, пропущен: ' + Result);
+        Result := '';
+      end;
+    end;
   end;
   {$IFNDEF UNIX}
   if (Result <> '') and ASettings.GitSh then
