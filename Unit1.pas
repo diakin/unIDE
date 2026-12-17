@@ -75,6 +75,7 @@ uses
   DevTools,       // меню Instruments: MinGW 32-bit, GCC, Clang, Python
   MakeProj,       // проект C / C++ со сборкой make (Makefile)
   GoProj,         // проект Go: go build, свой Go 1.20.14 (tools\go)
+  CMakeTool,      // свой CMake 3.31 (tools\cmake), поиск cmake и ninja
   ArdSimHost,     // вкладка Emulator: скетч, собранный ArdSim, в правой панели
   ArdWinMap,      // карта окон скетча: switch (WinState), меню, переходы
   ArdWinMapView,  // окно карты окон (Arduino - Window Map)
@@ -4320,6 +4321,7 @@ type
                          var ABinDirs: string): string;
     function  CompileMake: Boolean;
     procedure MakeRunProgram;
+    procedure MakeCMakeTools(var ABinDirs, ACMake, ANinja: string);
     // Проект Go (GoProj): go build, Run, свой Go в меню Instruments
     function  GoSettingsOf(const APrj: string;
                            var ASettings: TGoSettings): Boolean;
@@ -4327,6 +4329,10 @@ type
     function  GoToolOf(const ASettings: TGoSettings): string;
     function  GoEnsure(AAsk: Boolean): string;
     procedure GoFindInstallClick(Sender: TObject);
+    // CMake (CMakeTool): свой CMake в меню Instruments
+    function  CMakeCheckExe(const AExe: string; ALog: Boolean): Boolean;
+    function  CMakeEnsure(AAsk: Boolean): string;
+    procedure CMakeFindInstallClick(Sender: TObject);
     function  CompileGo: Boolean;
     procedure GoRunProgram;
     function  LazCompilerOptions(const ALpi: string): string;
@@ -66896,12 +66902,56 @@ begin
   {$ENDIF}
 end;
 
+// Для make-проектов на CMake (Walker64: Makefile.unide): в ABinDirs (после
+// папок make) - bin своего CMake (tools\cmake) и своего 64-битного MinGW-w64
+// (tools\mingw: x86_64-w64-mingw32-gcc; gcc.exe без приставки там нет, gcc
+// 32-битного MinGW остаётся первым). ACMake - первый найденный cmake не
+// старше 3.25, ANinja - первая найденная ninja (пусто - нет); сборка кладёт
+// их в переменные CMAKE и NINJA процесса make
+procedure TForm1.MakeCMakeTools(var ABinDirs, ACMake, ANinja: string);
+var
+  Found: TStringList;
+  ItemIdx: Integer;
+
+  procedure AddDir(const ADir: string);
+  begin
+    if (ADir = '') or not DirectoryExists(ADir) then
+      Exit;
+    if ABinDirs <> '' then
+      ABinDirs := ABinDirs + ';';
+    ABinDirs := ABinDirs + ADir;
+  end;
+
+begin
+  ACMake := '';
+  ANinja := '';
+  if CMakeLocalExe <> '' then
+    AddDir(ExcludeTrailingPathDelimiter(ExtractFilePath(CMakeLocalExe)));
+  if MingwLocalGpp <> '' then
+    AddDir(ExcludeTrailingPathDelimiter(ExtractFilePath(
+      string(MingwLocalGpp))));
+  Found := TStringList.Create;
+  try
+    CMakeFindAll(Found);
+    for ItemIdx := 0 to Found.Count - 1 do
+      if CMakeCheckExe(Found[ItemIdx], False) then
+      begin
+        ACMake := Found[ItemIdx];
+        Break;
+      end;
+    if NinjaFindAll(Found) > 0 then
+      ANinja := Found[0];
+  finally
+    Found.Free;
+  end;
+end;
+
 function TForm1.CompileMake: Boolean;
 var
   BuildPrj, MakeExe, BinDirs, MakeFileFull, MakeArgsText, GccOut,
   GccMachine, StageName: string;
   {$IFNDEF UNIX}
-  OldPath: string;
+  OldPath, CMakeExe, NinjaExe, OldCMake, OldNinja: string;
   {$ENDIF}
   MakeCfg: TMakeSettings;
   Lines: TStringList;
@@ -66976,6 +67026,14 @@ begin
     Exit;
   end;
   LogComp('make:        ' + MakeExe);
+  {$IFNDEF UNIX}
+  // CMake, ninja и 64-битный MinGW-w64 - для make-проектов на CMake
+  MakeCMakeTools(BinDirs, CMakeExe, NinjaExe);
+  if CMakeExe <> '' then
+    LogComp('CMAKE:       ' + CMakeExe);
+  if NinjaExe <> '' then
+    LogComp('NINJA:       ' + NinjaExe);
+  {$ENDIF}
   if BinDirs <> '' then
     LogComp('PATH сборки: ' + BinDirs + ';%PATH%');
   // Разрядность gcc рядом с make: Walker и lcc - только 32 бита
@@ -67014,6 +67072,12 @@ begin
   if BinDirs <> '' then
     Windows.SetEnvironmentVariable(PChar('PATH'), PChar(BinDirs + ';' +
                                    OldPath));
+  OldCMake := SysUtils.GetEnvironmentVariable('CMAKE');
+  OldNinja := SysUtils.GetEnvironmentVariable('NINJA');
+  if CMakeExe <> '' then
+    Windows.SetEnvironmentVariable(PChar('CMAKE'), PChar(CMakeExe));
+  if NinjaExe <> '' then
+    Windows.SetEnvironmentVariable(PChar('NINJA'), PChar(NinjaExe));
   {$ENDIF}
   BusyBegin('Сборка ' + BuildPrj);
   try
@@ -67041,6 +67105,14 @@ begin
   finally
     {$IFNDEF UNIX}
     Windows.SetEnvironmentVariable(PChar('PATH'), PChar(OldPath));
+    if OldCMake = '' then
+      Windows.SetEnvironmentVariable(PChar('CMAKE'), nil)
+    else
+      Windows.SetEnvironmentVariable(PChar('CMAKE'), PChar(OldCMake));
+    if OldNinja = '' then
+      Windows.SetEnvironmentVariable(PChar('NINJA'), nil)
+    else
+      Windows.SetEnvironmentVariable(PChar('NINJA'), PChar(OldNinja));
     {$ENDIF}
     FRosBuilding := False;
     FCompDlgOwned := False;
@@ -67325,6 +67397,196 @@ begin
       FCompDlg.FinishBuild(False, 'Не установлено, подробности - ' +
                            'Compilation log');
   end;
+end;
+
+// cmake --version: первая строка ответа - в журнал (ALog); True - ответил и
+// версия не старше CMakeNeedMajor.CMakeNeedMinor (3.25)
+function TForm1.CMakeCheckExe(const AExe: string; ALog: Boolean): Boolean;
+var
+  Output, VersionLine: string;
+  RunCode, VerMajor, VerMinor: Integer;
+begin
+  Result := False;
+  RunCode := DevRunCapture(AExe, '--version', 20000, Output);
+  VersionLine := DevFirstLine(Output);
+  if RunCode <> 0 then
+  begin
+    if ALog then
+    begin
+      if RunCode = -2 then
+        LogComp('  cmake --version: не ответил за 20 с')
+      else if RunCode = -1 then
+        LogComp('  cmake --version: не запустился - ' + Output)
+      else
+        LogComp('  cmake --version: код ' + IntToStr(RunCode) + ' - ' +
+                VersionLine);
+    end;
+    Exit;
+  end;
+  if ALog then
+    LogComp('  ' + VersionLine);
+  if not CMakeParseVersion(VersionLine, VerMajor, VerMinor) then
+  begin
+    if ALog then
+      LogComp('  версия не разобрана');
+    Exit;
+  end;
+  Result := CMakeVersionFits(VerMajor, VerMinor);
+  if not Result and ALog then
+    LogComp('  старый: проектам на CMake вроде Walker64 нужен ' +
+            IntToStr(CMakeNeedMajor) + '.' + IntToStr(CMakeNeedMinor) +
+            ' и новее');
+end;
+
+// cmake.exe своего CMake; нет - (AAsk) вопрос и установка CMake CMakeVersion
+// (и своего 7-Zip). Отказ или не вышло - пусто
+function TForm1.CMakeEnsure(AAsk: Boolean): string;
+var
+  OsInfo: TSzOsInfo;
+  Target, SevenZip, Note, ErrText: string;
+  Need7Zip: Boolean;
+  Stage7Zip, StageCMake: Integer;
+  Plan: TSzPlan;
+begin
+  Result := CMakeLocalExe;
+  if (Result <> '') or not AAsk then
+    Exit;
+  ShowCompLog;
+  {$IFDEF UNIX}
+  LogComp('CMake: на Linux - пакет системы: sudo apt install cmake ninja-build');
+  Exit;
+  {$ENDIF}
+  SzGetOsInfo(OsInfo);
+  if not OsInfo.IsNT or not OsInfo.Is64 or (OsInfo.Major < 6) or
+     ((OsInfo.Major = 6) and (OsInfo.Minor < 1)) then
+  begin
+    LogComp('CMake: xPack CMake ' + CMakeVersion + ' работает в 64-битной ' +
+            'Windows 7 и новее, здесь ' + OsInfo.Name + '. Другие сборки - ' +
+            CMakeSite);
+    Exit;
+  end;
+  Target := string(CMakeChooseTargetDir);
+  if Target = '' then
+  begin
+    LogComp('CMake: нет папки для установки - в ' + string(CMakeAppDir) +
+            ' и ' + string(CMakeUserDir) + ' не записать');
+    Exit;
+  end;
+  SevenZip := string(SzLocalExe);
+  Need7Zip := SevenZip = '';
+  Note := '';
+  if Need7Zip then
+    Note := #13#10'Сначала будет скачан свой 7-Zip unIDE (около 2 МБ): им ' +
+            'распаковывается архив CMake.';
+  if not MingwHasUcrt then
+    Note := Note + #13#10'В Windows нет Universal C Runtime (ucrtbase.dll): ' +
+            'без него CMake из xPack, скорее всего, не запустится - ' +
+            'обновление ставит Instruments - Install MinGW-w64.';
+  if MessageDlg('9841:Своего CMake нет.'#13#10#13#10'Скачать CMake ' +
+                CMakeVersion + ' (xPack, около 45 МБ) с GitHub и распаковать ' +
+                'в ' + Target + '?' + Note + #13#10#13#10'Официальный CMake ' +
+                'с 4.3 требует Windows 10; xPack CMake 3.31 работает в ' +
+                'Windows 7 x64 с UCRT. В системе ничего не ставится: ни ' +
+                'реестра, ни PATH. SHA-256 архива сверяется.',
+                mtConfirmation, [mbOK, mbCancel], 0) <> mrOk then
+    Exit;
+  CompDlgOpen('CMake ' + CMakeVersion);
+  FCompDlg.Caption := 'Установка CMake';
+  Stage7Zip := -1;
+  if Need7Zip then
+    Stage7Zip := FCompDlg.AddStage('7-Zip ' + SzVersion, 5);
+  StageCMake := FCompDlg.AddStage('CMake ' + CMakeVersion, 95);
+  BusyBegin('Установка CMake');
+  try
+    if Need7Zip then
+    begin
+      SevenZip := RosSetup7Zip(Stage7Zip);
+      if SevenZip = '' then
+        Exit;
+    end;
+    FCompDlg.StartStage(StageCMake, 0, 'скачивание');
+    FRosInstallStage := StageCMake;
+    Plan := CMakePlan(SevenZip, OsInfo.Name);
+    LogComp('CMake: скачивание ' + Plan.Files[0].Url1 + ', затем распаковка ' +
+            'в ' + Target);
+    if not SzInstallPlanSync(Target, Plan, RosInstallProgress, ErrText) then
+    begin
+      FCompDlg.EndStage(StageCMake, False, ErrText);
+      LogComp('CMake: не установлен - ' + ErrText + '. Страница выпусков: ' +
+              CMakeSite);
+      Exit;
+    end;
+    Result := CMakeLocalExe;
+    FCompDlg.EndStage(StageCMake, Result <> '', 'CMake ' + CMakeVersion);
+    if Result = '' then
+      LogComp('CMake: bin\' + CMakeExeName + ' после установки не найден')
+    else
+    begin
+      LogComp('CMake ' + CMakeVersion + ': ' + Result);
+      CMakeCheckExe(Result, True);
+    end;
+  finally
+    BusyEnd('Установка CMake', Result <> '');
+    if FCompDlg.AbortRequested then
+      FCompDlg.FinishBuild(False, 'Остановлено')
+    else if Result <> '' then
+      FCompDlg.FinishBuild(True, 'Установлено')
+    else
+      FCompDlg.FinishBuild(False, 'Не установлено, подробности - ' +
+                           'Compilation log');
+  end;
+end;
+
+// Instruments - Find or Install CMake: все найденные cmake с версией и ninja;
+// cmake не старше 3.25 нет - установка своего
+procedure TForm1.CMakeFindInstallClick(Sender: TObject);
+var
+  Found: TStringList;
+  ItemIdx, RunCode: Integer;
+  AnyFits: Boolean;
+  OwnExe, Output: string;
+begin
+  if FBusyDepth > 0 then
+    Exit;
+  ShowCompLog;
+  AnyFits := False;
+  Found := TStringList.Create;
+  try
+    CMakeFindAll(Found);
+    for ItemIdx := 0 to Found.Count - 1 do
+    begin
+      LogComp('CMake: ' + Found[ItemIdx]);
+      if CMakeCheckExe(Found[ItemIdx], True) then
+        AnyFits := True;
+    end;
+    if Found.Count = 0 then
+      LogComp('CMake не найден (свой tools\cmake, PATH, Program Files\CMake, ' +
+              CMakeRosBEBin + ')');
+    NinjaFindAll(Found);
+    for ItemIdx := 0 to Found.Count - 1 do
+    begin
+      RunCode := DevRunCapture(Found[ItemIdx], '--version', 20000, Output);
+      if RunCode = 0 then
+        LogComp('Ninja: ' + Found[ItemIdx] + ' - ' + DevFirstLine(Output))
+      else
+        LogComp('Ninja: ' + Found[ItemIdx] + ' - не ответил (код ' +
+                IntToStr(RunCode) + ')');
+    end;
+    if Found.Count = 0 then
+      LogComp('Ninja не найдена (tools\cmake\bin, PATH, ' + CMakeRosBEBin +
+              '): ninja.exe - один файл, его можно положить в tools\cmake\bin');
+  finally
+    Found.Free;
+  end;
+  if AnyFits then
+  begin
+    LogComp('Сборка make берёт первый подходящий cmake и первую ninja ' +
+            '(переменные CMAKE и NINJA, Makefile.unide Walker64)');
+    Exit;
+  end;
+  OwnExe := CMakeEnsure(True);
+  if OwnExe <> '' then
+    LogComp('Готово: ' + OwnExe);
 end;
 
 // Instruments - Find or Install Go: все найденные с версией; подходящего
@@ -81971,6 +82233,13 @@ begin
     'go version; подходящего нет - скачать Go ' + GoVersion + ' (последний ' +
     'для Windows 7, около 110 МБ) в tools\go. В реестр и PATH ничего не ' +
     'пишется', GoFindInstallClick);
+  NewItem('Find or Install CMake ' + CMakeVersion + ' (tools\cmake)...',
+    'Найти CMake (свой tools\cmake, PATH, Program Files\CMake, RosBE) и ' +
+    'ninja, проверить --version; CMake ' + IntToStr(CMakeNeedMajor) + '.' +
+    IntToStr(CMakeNeedMinor) + ' и новее нет - скачать xPack CMake ' +
+    CMakeVersion + ' (Windows 7 x64 с UCRT, около 45 МБ) в tools\cmake. ' +
+    'Нужен make-проектам на CMake (Walker64: Makefile.unide); в реестр и ' +
+    'PATH ничего не пишется', CMakeFindInstallClick);
 end;
 
 // Программа AExe с параметрами AArgs: первая строка ответа - в журнал
