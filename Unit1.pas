@@ -67404,11 +67404,16 @@ end;
 function TForm1.CMakeCheckExe(const AExe: string; ALog: Boolean): Boolean;
 var
   Output, VersionLine: string;
-  RunCode, VerMajor, VerMinor: Integer;
+  RunCode, VerMajor, VerMinor, LinePos: Integer;
 begin
   Result := False;
   RunCode := DevRunCapture(AExe, '--version', 20000, Output);
+  // CMake из RosBE без консоли сначала пишет 'Failed to create ConsoleBuf!' -
+  // версия ищется по строке 'cmake version'
   VersionLine := DevFirstLine(Output);
+  LinePos := Pos('cmake version', LowerCase(Output));
+  if LinePos > 0 then
+    VersionLine := DevFirstLine(Copy(Output, LinePos, MaxInt));
   if RunCode <> 0 then
   begin
     if ALog then
