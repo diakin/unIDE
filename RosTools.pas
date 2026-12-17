@@ -255,6 +255,11 @@ var
   IsWow64Proc: TIsWow64Process;
   Wow64: BOOL;
 begin
+  {$IFDEF CPUX86_64}
+  // 64-битная сборка unIDE (Lazarus, Win64): сам процесс 64-битный, WOW64 нет
+  Result := True;
+  Exit;
+  {$ENDIF}
   Result := False;
   // IsWow64Process есть не во всех Windows и не объявлена в Delphi 7
   @IsWow64Proc := GetProcAddress(GetModuleHandle(kernel32),

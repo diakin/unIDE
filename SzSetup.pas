@@ -576,7 +576,7 @@ begin
       end;
     end;
   end;
-  // 64-битная ли Windows: unIDE - 32-битная программа (WOW64)
+  // 64-битная ли Windows: unIDE Delphi 7 - 32-битная программа (WOW64)
   Kernel := GetModuleHandle('kernel32.dll');
   if Kernel <> 0 then
   begin
@@ -603,6 +603,14 @@ begin
         AInfo.Is64 := Wow64;
     end;
   end;
+  {$IFDEF CPUX86_64}
+  // 64-битная сборка unIDE (Lazarus, Win64): процесс сам 64-битный, WOW64
+  // нет - IsWow64Process отвечает False, а IsWow64Process2 в Windows 7 нет.
+  // 64-битный процесс x64 идёт только в 64-битной Windows (на ARM64 -
+  // эмуляция x64: IsArm64 уже задан IsWow64Process2)
+  if not AInfo.IsArm64 then
+    AInfo.Is64 := True;
+  {$ENDIF}
 
   if not AInfo.IsNT then
     AInfo.Name := 'Windows 95 / 98 / Me'
