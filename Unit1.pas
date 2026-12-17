@@ -15694,6 +15694,20 @@ begin
       FindClose(SR);
     end;
   end;
+  // Проект C / C++ со сборкой make: исходники бывают только в подпапках
+  // (code\, src\), а в корне - Makefile; тогда главный файл - он (Walker64:
+  // Makefile.unide)
+  if (AList.Count = 0) and MakeProjectType(AType) and
+     (FindFirst(IncludeTrailingPathDelimiter(ADir) + '*',
+                faAnyFile and not faDirectory, SR) = 0) then
+  try
+    repeat
+      if ((SR.Attr and faDirectory) = 0) and MakeIsMakefileName(SR.Name) then
+        AList.Add(SR.Name);
+    until FindNext(SR) <> 0;
+  finally
+    FindClose(SR);
+  end;
   Result := AList.Count;
 end;
 
@@ -15720,8 +15734,12 @@ begin
   try
     if MainFilesIn(ADir, AType, StrList) = 0 then
     begin
-      ShowMessage('6900:В папке нет файла проекта ' + AType + ' (' +
-                  MainMasksFor(AType) + '):'#13#10 + ADir);
+      if MakeProjectType(AType) then
+        ShowMessage('6900:В папке нет файла проекта ' + AType + ' (' +
+                    MainMasksFor(AType) + ') и нет Makefile:'#13#10 + ADir)
+      else
+        ShowMessage('6900:В папке нет файла проекта ' + AType + ' (' +
+                    MainMasksFor(AType) + '):'#13#10 + ADir);
       Exit;
     end;
 
