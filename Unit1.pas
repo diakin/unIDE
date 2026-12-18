@@ -14601,6 +14601,7 @@ var
   // Новый проект FreeBASIC: вид результата (fbOut*), главный файл
   NewFbKind: Integer;
   FbMain: string;
+  SubList: TStringList; // вложенные папки с главным файлом проекта
 
   // Есть ли в папке хоть один .pas. Расширение сверяется ещё раз: маска
   // *.pas по коротким именам находит и file.pas~ (FILE~1.PAS).
@@ -14621,6 +14622,35 @@ var
       until FindNext(SR) <> 0;
     finally
       FindClose(SR);
+    end;
+  end;
+
+  // Вложенные папки (один уровень) с главным файлом проекта этого типа -
+  // полные пути с \ на конце. Папки на "." (.git, .vs) пропускаются.
+  // Так лежат проекты в корне репозитория: WalkerRec\WalkerRec\walkerrec.lpr
+  procedure FindSubdirsWithMain(const ADir, AType: string; AList: TStrings);
+  var
+    SR: TSearchRec;
+    Found: TStringList;
+  begin
+    AList.Clear;
+    if MainMasksFor(AType) = '' then
+      Exit;
+    Found := TStringList.Create;
+    try
+      if FindFirst(ADir + '*', faDirectory, SR) = 0 then
+      try
+        repeat
+          if ((SR.Attr and faDirectory) <> 0) and (SR.Name <> '') and
+             (SR.Name[1] <> '.') and
+             (MainFilesIn(ADir + SR.Name, AType, Found) > 0) then
+            AList.Add(ADir + SR.Name + '\');
+        until FindNext(SR) <> 0;
+      finally
+        FindClose(SR);
+      end;
+    finally
+      Found.Free;
     end;
   end;
 
@@ -14813,6 +14843,50 @@ begin
       Dir + #13#10#13#10'Отметьте "На базе существующего проекта" и ' +
       'выберите корень исходников (reactos, LiberNT).');
       Exit;
+    end;
+
+    // Главного файла этого типа в выбранной папке нет, а во вложенной он
+    // есть (выбран корень репозитория, проект - в его подпапке:
+    // WalkerRec\WalkerRec\walkerrec.lpr). Раньше в корне молча создавалась
+    // заготовка и собиралась пустая форма; теперь - вопрос.
+    if DirectoryExists(Dir) and NewPrjHasTemplate(Tp) and
+       (MainFilesIn(Dir, Tp, SL) = 0) and
+       not (((CompareText(Tp, 'Delphi') = 0) or
+             (CompareText(Tp, 'Lazarus') = 0)) and DirHasPas(Dir)) then
+    begin
+      SubList := TStringList.Create;
+      try
+        FindSubdirsWithMain(Dir, Tp, SubList);
+        if SubList.Count = 1 then
+          case MessageDlg('9842:В папке нет файла проекта ' + Tp + ' (' +
+            MainMasksFor(Tp) + '):'#13#10 + Dir + #13#10#13#10 +
+            'Он есть во вложенной папке:'#13#10 + SubList[0] + #13#10#13#10 +
+            'Да - взять готовый проект из неё.'#13#10 +
+            'Нет - создать заготовку в выбранной папке.',
+            mtConfirmation, [mbYes, mbNo, mbCancel], 0) of
+            mrYes:
+              begin
+                LogDiag('New Project: в ' + Dir + ' нет главного файла ' +
+                  Tp + ', взята вложенная папка ' + SubList[0]);
+                Dir := SubList[0];
+                OnBase := True;
+                FNewPrjMain := '';
+              end;
+            mrNo: ;
+          else
+            Exit;
+          end
+        else if SubList.Count > 1 then
+          if MessageDlg('9843:В папке нет файла проекта ' + Tp + ' (' +
+            MainMasksFor(Tp) + '):'#13#10 + Dir + #13#10#13#10 +
+            'Он есть во вложенных папках:'#13#10 + SubList.Text + #13#10 +
+            'Чтобы взять готовый проект, укажите одну из них в поле папки.' +
+            #13#10#13#10'Создать заготовку в выбранной папке?',
+            mtConfirmation, [mbYes, mbNo], 0) <> mrYes then
+            Exit;
+      finally
+        SubList.Free;
+      end;
     end;
 
     // «На базе существующего», а главного файла этого типа в папке нет
