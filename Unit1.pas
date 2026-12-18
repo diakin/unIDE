@@ -66925,10 +66925,17 @@ begin
     end;
   end;
   {$IFNDEF UNIX}
-  if (Result <> '') and ASettings.GitSh then
+  // Почему usr\bin не попал в PATH - в журнал (17.12.2026: Git в системе
+  // был, а в PATH сборки Walker64 usr\bin не оказалось)
+  if (Result <> '') and not ASettings.GitSh then
+    LogComp('Git usr\bin:  выключено в свойствах проекта')
+  else if Result <> '' then
   begin
     GitRoot := string(GitFindRoot(GitHow));
-    if GitRoot <> '' then
+    if GitRoot = '' then
+      LogComp('Git usr\bin:  Git for Windows не найден (Instruments - Find ' +
+              'or Install Git)')
+    else
     begin
       UsrBin := IncludeTrailingPathDelimiter(GitRoot) + 'usr\bin';
       if DirectoryExists(UsrBin) then
@@ -66936,7 +66943,9 @@ begin
         if ABinDirs <> '' then
           ABinDirs := ABinDirs + ';';
         ABinDirs := ABinDirs + UsrBin;
-      end;
+      end
+      else
+        LogComp('Git usr\bin:  нет папки ' + UsrBin + ' (Git: ' + GitHow + ')');
     end;
   end;
   {$ENDIF}
