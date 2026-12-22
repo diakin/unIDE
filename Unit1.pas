@@ -76,6 +76,7 @@ uses
   MakeProj,       // проект C / C++ со сборкой make (Makefile)
   GoProj,         // проект Go: go build, свой Go 1.20.14 (tools\go)
   CMakeTool,      // свой CMake 3.31 (tools\cmake), поиск cmake и ninja
+  NsisTool,       // свой NSIS 3 (tools\nsis), поиск makensis
   ArdSimHost,     // вкладка Emulator: скетч, собранный ArdSim, в правой панели
   ArdWinMap,      // карта окон скетча: switch (WinState), меню, переходы
   ArdWinMapView,  // окно карты окон (Arduino - Window Map)
@@ -4343,6 +4344,15 @@ type
     function  CMakeCheckExe(const AExe: string; ALog: Boolean): Boolean;
     function  CMakeEnsure(AAsk: Boolean): string;
     procedure CMakeFindInstallClick(Sender: TObject);
+    // NSIS (NsisTool): свой NSIS в меню Instruments
+    function  NsisCheckExe(const AExe: string; ALog: Boolean): Boolean;
+    function  NsisEnsure(AAsk: Boolean): string;
+    function  NsisToolExe: string;
+    procedure NsisFindInstallClick(Sender: TObject);
+    // Список компиляторов (IDE Options - Compilers): путь инструмента
+    function  CompToolSetting(const AType, AKey: string): string;
+    procedure CompToolRegister(const AType, AKey, AExe: string);
+    procedure MakeToolsEnv(var AGo, ALazbuild, AMakensis: string);
     function  CompileGo: Boolean;
     procedure GoRunProgram;
     function  LazCompilerOptions(const ALpi: string): string;
@@ -67186,6 +67196,8 @@ var
   GccMachine, StageName: string;
   {$IFNDEF UNIX}
   OldPath, CMakeExe, NinjaExe, OldCMake, OldNinja: string;
+  ToolNames, ToolValues, ToolOld: array[0..2] of string;
+  ToolIdx: Integer;
   {$ENDIF}
   MakeCfg: TMakeSettings;
   Lines: TStringList;
@@ -67267,6 +67279,23 @@ begin
     LogComp('CMAKE:       ' + CMakeExe);
   if NinjaExe <> '' then
     LogComp('NINJA:       ' + NinjaExe);
+  // Go, lazbuild и makensis - из списка компиляторов (IDE Options -
+  // Compilers), иначе найденные; переменная, заданная в Windows, при пустом
+  // поле остаётся (MakeToolsEnv)
+  ToolNames[0] := 'GO';
+  ToolNames[1] := 'LAZBUILD';
+  ToolNames[2] := 'MAKENSIS';
+  MakeToolsEnv(ToolValues[0], ToolValues[1], ToolValues[2]);
+  for ToolIdx := 0 to 2 do
+  begin
+    ToolOld[ToolIdx] := SysUtils.GetEnvironmentVariable(ToolNames[ToolIdx]);
+    if ToolValues[ToolIdx] <> '' then
+      LogComp(Copy(ToolNames[ToolIdx] + ':            ', 1, 13) +
+              ToolValues[ToolIdx])
+    else if ToolOld[ToolIdx] <> '' then
+      LogComp(Copy(ToolNames[ToolIdx] + ':            ', 1, 13) +
+              ToolOld[ToolIdx] + '   (переменная Windows)');
+  end;
   {$ENDIF}
   if BinDirs <> '' then
     LogComp('PATH сборки: ' + BinDirs + ';%PATH%');
@@ -67312,6 +67341,10 @@ begin
     Windows.SetEnvironmentVariable(PChar('CMAKE'), PChar(CMakeExe));
   if NinjaExe <> '' then
     Windows.SetEnvironmentVariable(PChar('NINJA'), PChar(NinjaExe));
+  for ToolIdx := 0 to 2 do
+    if ToolValues[ToolIdx] <> '' then
+      Windows.SetEnvironmentVariable(PChar(ToolNames[ToolIdx]),
+                                     PChar(ToolValues[ToolIdx]));
   {$ENDIF}
   BusyBegin('Сборка ' + BuildPrj);
   try
@@ -67347,6 +67380,12 @@ begin
       Windows.SetEnvironmentVariable(PChar('NINJA'), nil)
     else
       Windows.SetEnvironmentVariable(PChar('NINJA'), PChar(OldNinja));
+    for ToolIdx := 0 to 2 do
+      if ToolOld[ToolIdx] = '' then
+        Windows.SetEnvironmentVariable(PChar(ToolNames[ToolIdx]), nil)
+      else
+        Windows.SetEnvironmentVariable(PChar(ToolNames[ToolIdx]),
+                                       PChar(ToolOld[ToolIdx]));
     {$ENDIF}
     FRosBuilding := False;
     FCompDlgOwned := False;
@@ -67498,16 +67537,25 @@ begin
   {$ENDIF}
 end;
 
-// go.exe для сборки: из настроек, иначе первый найденный (свой - первым),
-// который подходит этой Windows. Не найден - пусто
+// go.exe для сборки: из настроек проекта, иначе из списка компиляторов
+// (IDE Options - Compilers - Go), иначе свой tools\go, иначе из найденных
+// самый новый, который подходит этой Windows (в Windows 7 - не новее 1.20:
+// старый Go из PATH не должен перебить 1.20, go.mod требует свою версию).
+// Не найден - пусто
 function TForm1.GoToolOf(const ASettings: TGoSettings): string;
 var
   Found: TStringList;
-  ItemIdx, GoMajor, GoMinor: Integer;
+  ItemIdx, GoMajor, GoMinor, BestMajor, BestMinor: Integer;
   Output: string;
   OsInfo: TSzOsInfo;
 begin
   Result := ASettings.Tool;
+  if Result <> '' then
+    Exit;
+  Result := CompToolSetting('Go', 'GoFile');
+  if (Result <> '') and FileExists(Result) then
+    Exit;
+  Result := GoLocalExe;
   if Result <> '' then
     Exit;
   {$IFNDEF UNIX}
@@ -67516,23 +67564,30 @@ begin
   OsInfo.Major := 0;
   OsInfo.Minor := 0;
   {$ENDIF}
+  BestMajor := -1;
+  BestMinor := -1;
   Found := TStringList.Create;
   try
     GoFindAll(Found);
     for ItemIdx := 0 to Found.Count - 1 do
     begin
-      // Своему не нужна проверка версии: он ставится 1.20.14
-      if CompareText(Found[ItemIdx], GoLocalExe) = 0 then
+      if DevRunCapture(Found[ItemIdx], 'version', 20000, Output) <> 0 then
+        Continue;
+      if not GoParseVersion(DevFirstLine(Output), GoMajor, GoMinor) then
+      begin
+        // версия не разобрана - только если другого нет
+        GoMajor := 0;
+        GoMinor := 0;
+      end
+      else if not GoVersionFitsOs(GoMajor, GoMinor, OsInfo.Major,
+                                  OsInfo.Minor) then
+        Continue;
+      if (GoMajor > BestMajor) or
+         ((GoMajor = BestMajor) and (GoMinor > BestMinor)) then
       begin
         Result := Found[ItemIdx];
-        Exit;
-      end;
-      if (DevRunCapture(Found[ItemIdx], 'version', 20000, Output) = 0) and
-         (not GoParseVersion(DevFirstLine(Output), GoMajor, GoMinor) or
-          GoVersionFitsOs(GoMajor, GoMinor, OsInfo.Major, OsInfo.Minor)) then
-      begin
-        Result := Found[ItemIdx];
-        Exit;
+        BestMajor := GoMajor;
+        BestMinor := GoMinor;
       end;
     end;
   finally
@@ -67828,6 +67883,287 @@ begin
     LogComp('Готово: ' + OwnExe);
 end;
 
+// ---------------------------------------------------------------------------
+//  Список компиляторов (IDE Options - Compilers): путь инструмента, который
+//  нашёл или поставил Find or Install, пишется туда (Go - GoFile, NSIS -
+//  MakensisFile; у Lazarus - LazarusPath). Сборка make берёт пути оттуда и
+//  передаёт make переменными GO, LAZBUILD и MAKENSIS только на время сборки
+//  (MakeToolsEnv), как CMAKE и NINJA. В реестр и в переменные Windows
+//  ничего не пишется.
+// ---------------------------------------------------------------------------
+
+// Значение поля AKey страницы типа AType ('' - не задано)
+function TForm1.CompToolSetting(const AType, AKey: string): string;
+var
+  Ini: TIniFile;
+begin
+  Result := '';
+  if not FileExists(SettingsFileName) then
+    Exit;
+  Ini := TIniFile.Create(SettingsFileName);
+  try
+    Result := Trim(StripIniComment(Ini.ReadString(CompilerSection(AType),
+                                                  AKey, '')));
+  finally
+    Ini.Free;
+  end;
+end;
+
+// Записать AExe в поле AKey, если поле пустое или там файла нет; заданный
+// вручную путь к существующему файлу не меняется
+procedure TForm1.CompToolRegister(const AType, AKey, AExe: string);
+var
+  Ini: TIniFile;
+  Current: string;
+begin
+  if AExe = '' then
+    Exit;
+  Current := CompToolSetting(AType, AKey);
+  if Current <> '' then
+  begin
+    if CompareText(ExpandFileName(Current), ExpandFileName(AExe)) = 0 then
+      LogComp('Список компиляторов (IDE Options - Compilers - ' + AType +
+              '): ' + Current)
+    else if FileExists(Current) then
+    begin
+      LogComp('Список компиляторов (IDE Options - Compilers - ' + AType +
+              '): задан ' + Current + ' - он и остаётся; сборка берёт его');
+      Exit;
+    end;
+    if CompareText(ExpandFileName(Current), ExpandFileName(AExe)) = 0 then
+      Exit;
+  end;
+  Ini := TIniFile.Create(SettingsFileName);
+  try
+    Ini.WriteString(CompilerSection(AType), AKey, AExe);
+  finally
+    Ini.Free;
+  end;
+  LogComp('Записано в список компиляторов (IDE Options - Compilers - ' +
+          AType + '): ' + AExe);
+end;
+
+// makensis /VERSION: ответ - в журнал (ALog); True - ответил и это NSIS 3
+function TForm1.NsisCheckExe(const AExe: string; ALog: Boolean): Boolean;
+var
+  Output, VersionLine: string;
+  RunCode, VerMajor, VerMinor: Integer;
+begin
+  Result := False;
+  RunCode := DevRunCapture(AExe, '/VERSION', 20000, Output);
+  VersionLine := DevFirstLine(Output);
+  if RunCode <> 0 then
+  begin
+    if ALog then
+    begin
+      if RunCode = -2 then
+        LogComp('  makensis /VERSION: не ответил за 20 с')
+      else if RunCode = -1 then
+        LogComp('  makensis /VERSION: не запустился - ' + Output)
+      else
+        LogComp('  makensis /VERSION: код ' + IntToStr(RunCode) + ' - ' +
+                VersionLine);
+    end;
+    Exit;
+  end;
+  if ALog then
+    LogComp('  ' + VersionLine);
+  if not NsisParseVersion(VersionLine, VerMajor, VerMinor) then
+  begin
+    if ALog then
+      LogComp('  версия не разобрана');
+    Exit;
+  end;
+  Result := VerMajor >= NsisNeedMajor;
+  if not Result and ALog then
+    LogComp('  старый: нужен NSIS ' + IntToStr(NsisNeedMajor));
+end;
+
+// makensis для сборки: из списка компиляторов, иначе свой tools\nsis, иначе
+// первый найденный NSIS 3. Не найден - пусто
+function TForm1.NsisToolExe: string;
+var
+  Found: TStringList;
+  ItemIdx: Integer;
+begin
+  Result := CompToolSetting('NSIS', 'MakensisFile');
+  if (Result <> '') and FileExists(Result) then
+    Exit;
+  Result := NsisLocalExe;
+  if Result <> '' then
+    Exit;
+  Found := TStringList.Create;
+  try
+    NsisFindAll(Found);
+    for ItemIdx := 0 to Found.Count - 1 do
+      if NsisCheckExe(Found[ItemIdx], False) then
+      begin
+        Result := Found[ItemIdx];
+        Exit;
+      end;
+  finally
+    Found.Free;
+  end;
+end;
+
+// makensis.exe своего NSIS; нет - (AAsk) вопрос и установка NSIS
+// NsisVersion (и своего 7-Zip). Отказ или не вышло - пусто
+function TForm1.NsisEnsure(AAsk: Boolean): string;
+var
+  OsInfo: TSzOsInfo;
+  Target, SevenZip, Note, ErrText: string;
+  Need7Zip: Boolean;
+  Stage7Zip, StageNsis: Integer;
+  Plan: TSzPlan;
+begin
+  Result := NsisLocalExe;
+  if (Result <> '') or not AAsk then
+    Exit;
+  ShowCompLog;
+  {$IFDEF UNIX}
+  LogComp('NSIS: на Linux - пакет системы: sudo apt install nsis');
+  Exit;
+  {$ENDIF}
+  SzGetOsInfo(OsInfo);
+  if not OsInfo.IsNT then
+  begin
+    LogComp('NSIS: свой NSIS ставится в Windows NT (2000, XP, 7 и новее), ' +
+            'здесь ' + OsInfo.Name + '. Загрузка - ' + NsisPage);
+    Exit;
+  end;
+  Target := string(NsisChooseTargetDir);
+  if Target = '' then
+  begin
+    LogComp('NSIS: нет папки для установки - в ' + string(NsisAppDir) +
+            ' и ' + string(NsisUserDir) + ' не записать');
+    Exit;
+  end;
+  SevenZip := string(SzLocalExe);
+  Need7Zip := SevenZip = '';
+  Note := '';
+  if Need7Zip then
+    Note := #13#10'Сначала будет скачан свой 7-Zip unIDE (около 2 МБ): им ' +
+            'распаковывается архив NSIS.';
+  if MessageDlg('9844:NSIS 3 не найден.'#13#10#13#10'Скачать NSIS ' +
+                NsisVersion + ' (около 2,3 МБ) с SourceForge и распаковать ' +
+                'в ' + Target + '?' + Note + #13#10#13#10'makensis собирает ' +
+                'установщики (Walker64: цель installer). В системе ничего не ' +
+                'ставится: ни реестра, ни PATH. SHA-256 архива сверяется.',
+                mtConfirmation, [mbOK, mbCancel], 0) <> mrOk then
+    Exit;
+  CompDlgOpen('NSIS ' + NsisVersion);
+  FCompDlg.Caption := 'Установка NSIS';
+  Stage7Zip := -1;
+  if Need7Zip then
+    Stage7Zip := FCompDlg.AddStage('7-Zip ' + SzVersion, 30);
+  StageNsis := FCompDlg.AddStage('NSIS ' + NsisVersion, 70);
+  BusyBegin('Установка NSIS');
+  try
+    if Need7Zip then
+    begin
+      SevenZip := RosSetup7Zip(Stage7Zip);
+      if SevenZip = '' then
+        Exit;
+    end;
+    FCompDlg.StartStage(StageNsis, 0, 'скачивание');
+    FRosInstallStage := StageNsis;
+    Plan := NsisPlan(SevenZip, OsInfo.Name);
+    LogComp('NSIS: скачивание ' + Plan.Files[0].Url1 + ', затем распаковка ' +
+            'в ' + Target);
+    if not SzInstallPlanSync(Target, Plan, RosInstallProgress, ErrText) then
+    begin
+      FCompDlg.EndStage(StageNsis, False, ErrText);
+      LogComp('NSIS: не установлен - ' + ErrText + '. Страница загрузки: ' +
+              NsisPage);
+      Exit;
+    end;
+    Result := NsisLocalExe;
+    FCompDlg.EndStage(StageNsis, Result <> '', 'NSIS ' + NsisVersion);
+    if Result = '' then
+      LogComp('NSIS: ' + NsisExeName + ' после установки не найден')
+    else
+    begin
+      LogComp('NSIS ' + NsisVersion + ': ' + Result);
+      NsisCheckExe(Result, True);
+    end;
+  finally
+    BusyEnd('Установка NSIS', Result <> '');
+    if FCompDlg.AbortRequested then
+      FCompDlg.FinishBuild(False, 'Остановлено')
+    else if Result <> '' then
+      FCompDlg.FinishBuild(True, 'Установлено')
+    else
+      FCompDlg.FinishBuild(False, 'Не установлено, подробности - ' +
+                           'Compilation log');
+  end;
+end;
+
+// Instruments - Find or Install NSIS: все найденные makensis с версией;
+// NSIS 3 нет - установка своего. Найденный или поставленный - в список
+// компиляторов (NSIS - makensis.exe)
+procedure TForm1.NsisFindInstallClick(Sender: TObject);
+var
+  Found: TStringList;
+  ItemIdx: Integer;
+  AnyFits: Boolean;
+  OwnExe: string;
+begin
+  if FBusyDepth > 0 then
+    Exit;
+  ShowCompLog;
+  AnyFits := False;
+  Found := TStringList.Create;
+  try
+    NsisFindAll(Found);
+    for ItemIdx := 0 to Found.Count - 1 do
+    begin
+      LogComp('NSIS: ' + Found[ItemIdx]);
+      if NsisCheckExe(Found[ItemIdx], True) then
+        AnyFits := True;
+    end;
+    if Found.Count = 0 then
+      LogComp('NSIS не найден (свой tools\nsis, переменная MAKENSIS, PATH, ' +
+              'реестр HKLM\SOFTWARE\NSIS, Program Files\NSIS)');
+  finally
+    Found.Free;
+  end;
+  if AnyFits then
+  begin
+    OwnExe := NsisToolExe;
+    if OwnExe <> '' then
+      CompToolRegister('NSIS', 'MakensisFile', OwnExe);
+    Exit;
+  end;
+  OwnExe := NsisEnsure(True);
+  if OwnExe <> '' then
+  begin
+    LogComp('Готово: ' + OwnExe);
+    CompToolRegister('NSIS', 'MakensisFile', OwnExe);
+  end;
+end;
+
+// Пути для переменных GO, LAZBUILD и MAKENSIS сборки make: поле списка
+// компиляторов; не задано, а переменная уже есть в среде (задана в Windows)
+// - пусто, переменная остаётся как есть; иначе найденный инструмент. Пусто
+// - не трогать переменную
+procedure TForm1.MakeToolsEnv(var AGo, ALazbuild, AMakensis: string);
+var
+  Problem: string;
+begin
+  AGo := '';
+  if (CompToolSetting('Go', 'GoFile') <> '') or
+     (SysUtils.GetEnvironmentVariable('GO') = '') then
+    AGo := GoToolOf(GoEmptySettings);
+  ALazbuild := '';
+  if (CompToolSetting('Lazarus', 'LazarusPath') <> '') or
+     (SysUtils.GetEnvironmentVariable('LAZBUILD') = '') then
+    ALazbuild := LazbuildExe(Problem);
+  AMakensis := '';
+  if (CompToolSetting('NSIS', 'MakensisFile') <> '') or
+     (SysUtils.GetEnvironmentVariable('MAKENSIS') = '') then
+    AMakensis := NsisToolExe;
+end;
+
 // Instruments - Find or Install Go: все найденные с версией; подходящего
 // этой Windows нет - установка своего
 procedure TForm1.GoFindInstallClick(Sender: TObject);
@@ -67851,19 +68187,28 @@ begin
         AnyFits := True;
     end;
     if Found.Count = 0 then
-      LogComp('Go не найден (свой tools\go, GOROOT, PATH, Program Files\Go, ' +
-              'C:\Go, %USERPROFILE%\sdk\go1.*)')
+      LogComp('Go не найден (свой tools\go, переменная GO, GOROOT, PATH, ' +
+              'Program Files\Go, C:\Go, %USERPROFILE%\sdk\go1.*)')
     else if Found.Count > 1 then
-      LogComp('Сборка берёт первый подходящий; другой go.exe - Project - ' +
-              'Properties');
+      LogComp('Сборка берёт go.exe из списка компиляторов (IDE Options - ' +
+              'Compilers - Go), иначе свой, иначе самый новый подходящий; ' +
+              'у проекта Go - ещё Project - Properties');
   finally
     Found.Free;
   end;
   if AnyFits then
+  begin
+    OwnExe := GoToolOf(GoEmptySettings);
+    if OwnExe <> '' then
+      CompToolRegister('Go', 'GoFile', OwnExe);
     Exit;
+  end;
   OwnExe := GoEnsure(True);
   if OwnExe <> '' then
+  begin
     LogComp('Готово: ' + OwnExe);
+    CompToolRegister('Go', 'GoFile', OwnExe);
+  end;
 end;
 
 // Переменная окружения процесса unIDE (и того, что он запускает); пустое
@@ -82468,10 +82813,13 @@ begin
     'найденный Python (свой unIDE - первым)', PyWalkerPackagesClick);
   NewItem('-', '', nil);
   NewItem('Find or Install Go ' + GoVersion + ' (tools\go)...', 'Найти Go ' +
-    '(свой tools\go, GOROOT, PATH, Program Files\Go, C:\Go) и проверить ' +
+    '(свой tools\go, переменная GO, GOROOT, PATH, Program Files\Go, ' +
+    'C:\Go) и проверить ' +
     'go version; подходящего нет - скачать Go ' + GoVersion + ' (последний ' +
-    'для Windows 7, около 110 МБ) в tools\go. В реестр и PATH ничего не ' +
-    'пишется', GoFindInstallClick);
+    'для Windows 7, около 110 МБ) в tools\go. Найденный или поставленный ' +
+    'go.exe записывается в IDE Options - Compilers - Go, сборка make ' +
+    'передаёт его переменной GO. В реестр и PATH ничего не пишется',
+    GoFindInstallClick);
   NewItem('Find or Install CMake ' + CMakeVersion + ' (tools\cmake)...',
     'Найти CMake (свой tools\cmake, PATH, Program Files\CMake, RosBE) и ' +
     'ninja, проверить --version; CMake ' + IntToStr(CMakeNeedMajor) + '.' +
@@ -82479,6 +82827,13 @@ begin
     CMakeVersion + ' (Windows 7 x64 с UCRT, около 45 МБ) в tools\cmake. ' +
     'Нужен make-проектам на CMake (Walker64: Makefile.unide); в реестр и ' +
     'PATH ничего не пишется', CMakeFindInstallClick);
+  NewItem('Find or Install NSIS ' + NsisVersion + ' (tools\nsis)...',
+    'Найти NSIS 3 (свой tools\nsis, переменная MAKENSIS, PATH, реестр, ' +
+    'Program Files\NSIS) и проверить makensis /VERSION; нет - скачать NSIS ' +
+    NsisVersion + ' с SourceForge (около 2,3 МБ) в tools\nsis. Найденный ' +
+    'или поставленный makensis записывается в IDE Options - Compilers - ' +
+    'NSIS, сборка make передаёт его переменной MAKENSIS (Walker64: цель ' +
+    'installer); в реестр и PATH ничего не пишется', NsisFindInstallClick);
 end;
 
 // Программа AExe с параметрами AArgs: первая строка ответа - в журнал

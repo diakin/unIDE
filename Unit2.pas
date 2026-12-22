@@ -3769,6 +3769,20 @@ begin
       Fields.Add('LibPath|Library');
       Fields.Add('OutPath|Output');
     end
+    else if AType = 'Go' then
+    begin
+      // go.exe для сборки: проекта Go (если в его свойствах не задан свой)
+      // и make (переменная GO); пусто - свой tools\go или найденный.
+      // Заполняет Instruments - Find or Install Go
+      Fields.Add('GoFile|go.exe');
+    end
+    else if AType = 'NSIS' then
+    begin
+      // makensis.exe для сборки make (переменная MAKENSIS); пусто - свой
+      // tools\nsis или найденный. Заполняет Instruments - Find or Install
+      // NSIS
+      Fields.Add('MakensisFile|makensis.exe');
+    end
     else if AType = 'WebSite' then
     begin
       Fields.Add('BrowserFile|Browser (exe)');
@@ -3966,6 +3980,39 @@ begin
       'x86_64 и win64 дают 64-битный exe через кросс-компилятор ' +
       'ppcrossx64.exe (он ставится с Free Pascal для win32). Options - ' +
       'прочие ключи fpc через пробел, например -O3.';
+  end;
+
+  if (AType = 'Go') or (AType = 'NSIS') then
+  begin
+    Lbl := TLabel.Create(Self);
+    Lbl.Parent := pnlCompPage;
+    Lbl.Left := 12;
+    Lbl.Top := PosY + 8;
+    Lbl.AutoSize := False;
+    Lbl.WordWrap := True;
+    Lbl.Width := pnlCompPage.ClientWidth - 24;
+    Lbl.Height := 150;
+    Lbl.Anchors := [akLeft, akTop, akRight];
+    if AType = 'Go' then
+      Lbl.Caption :=
+        'go.exe - Go для сборки проекта Go (если в Project - Properties не ' +
+        'задан свой) и для make-проектов: сборка make передаёт его ' +
+        'переменной GO (Makefile.unide Walker64: GO ?= go). Пусто - свой ' +
+        'tools\go, иначе самый новый найденный, который работает в этой ' +
+        'Windows (в Windows 7 - Go 1.20).' + #13#10#13#10 +
+        'Поле заполняет Instruments - Find or Install Go. Переменные make ' +
+        'ставятся только на время сборки; в Windows ничего не пишется. ' +
+        'Поле пустое, а GO задана в Windows (setx) - остаётся она.'
+    else
+      Lbl.Caption :=
+        'makensis.exe - NSIS 3 для make-проектов, которые собирают ' +
+        'установщик: сборка make передаёт его переменной MAKENSIS ' +
+        '(Makefile.unide Walker64, цель installer). Пусто - свой ' +
+        'tools\nsis, иначе найденный (PATH, реестр, Program Files\NSIS).' +
+        #13#10#13#10 +
+        'Поле заполняет Instruments - Find or Install NSIS. lazbuild для ' +
+        'переменной LAZBUILD берётся со страницы Lazarus (Lazarus path). ' +
+        'Поле пустое, а MAKENSIS задана в Windows (setx) - остаётся она.';
   end;
 
   // Значения из editor.ini приводим в порядок сразу, не дожидаясь, пока
