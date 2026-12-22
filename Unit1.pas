@@ -3370,6 +3370,12 @@ type
     // Lazarus: разрядность сборки fpc.exe в рамке Project (32 - i386-win32,
     // 64 - x86_64-win64); пишется в Target CPU / OS проекта
     cmbLazBits: TUiComboBox;
+    // Цель make в рамке Project (сборщик Make): цели Makefile проекта;
+    // выбор пишется в цель проекта ([Make] Target - то же поле, что
+    // "Цель" в Project Properties). FMakeTargetsKey - Makefile и его время,
+    // по которым заполнен список (UpdateBuildBar, FillMakeTargetCombo)
+    cmbMakeTarget: TUiComboBox;
+    FMakeTargetsKey: string;
     // Галка "FB smart" в рамке Project (сборка rc.exe): перед rc.exe -
     // строгая проверка исходника переводом RqToFb в режиме Smart.
     // FRqStrict - главные файлы с галкой (editor.ini [RapidQ.Strict]).
@@ -3396,6 +3402,10 @@ type
     procedure FillRqIncCombo;
     procedure cmbRqIncChange(Sender: TObject);
     procedure cmbLazBitsChange(Sender: TObject);
+    procedure cmbMakeTargetChange(Sender: TObject);
+    procedure cmbMakeTargetDropDown(Sender: TObject);
+    procedure FillMakeTargetCombo(const ASettings: TMakeSettings;
+                                  AForce: Boolean);
     function  RapidQLoadCustomTypes(ALines: TStrings;
                                     const AFile: string): Integer;
     procedure RapidQFillObjTables(AObj: TObject);
@@ -16822,7 +16832,7 @@ end;
 procedure TForm1.UpdateBuildBar;
 var
   Kind, OutKind, Bits, RqComp, IncLeft: Integer;
-  RqViaFb, LazViaFpc: Boolean;
+  RqViaFb, LazViaFpc, MakeOk: Boolean;
   LazLpi, LazExe: string;
   Target, Why, Fqbn, BoardName, BoardText, PortText, ManualMark: string;
   RosCfg: TRosSettings;
@@ -16831,6 +16841,7 @@ var
 begin
   if (cmbBuildKind = nil) or (lblBuildTarget = nil) then
     Exit;
+  MakeOk := False;
   Kind := CurBuildKind;
   // Сборщик выбран вручную - это видно в подписи, а не только в подсказке
   ManualMark := '';
@@ -16875,12 +16886,17 @@ Target := '';
   // make: за Makefile - цель
   if (Kind = bkMake) and MakeSettingsOf(BuildProject, MakeCfg) then
   begin
+    MakeOk := True;
     if MakeCfg.Target <> '' then
       lblBuildTarget.Caption := lblBuildTarget.Caption + '  ' + MakeCfg.Target;
     lblBuildTarget.Hint := Target + #13#10 + 'make ' + MakeArgs(MakeCfg) +
       #13#10 + 'Папка: ' + MakeCfg.MakeDir + #13#10 +
-      'Цель, папка и запуск - Project - Properties';
+      'Цель - в списке справа или в Project - Properties; папка и запуск - ' +
+      'Project - Properties';
+    FillMakeTargetCombo(MakeCfg, False);
   end;
+  if cmbMakeTarget <> nil then
+    cmbMakeTarget.Visible := MakeOk and (cmbMakeTarget.Items.Count > 0);
   // Go: exe и команда go build
   if Kind = bkGo then
   begin
@@ -29259,6 +29275,18 @@ begin
     cmbLazBits.ShowHint := True;
     cmbLazBits.Visible := False;
     cmbLazBits.OnChange := cmbLazBitsChange;
+    // Make: цель - на месте этих списков (UpdateBuildBar,
+    // cmbMakeTargetChange)
+    cmbMakeTarget := TUiComboBox.Create(Self);
+    cmbMakeTarget.Parent := cmbFbKind.Parent;
+    cmbMakeTarget.Style := csDropDownList;
+    cmbMakeTarget.SetBounds(cmbFbKind.Left, cmbFbKind.Top, 124,
+                            cmbFbKind.Height);
+    cmbMakeTarget.DropDownCount := 20;
+    cmbMakeTarget.ShowHint := True;
+    cmbMakeTarget.Visible := False;
+    cmbMakeTarget.OnChange := cmbMakeTargetChange;
+    cmbMakeTarget.OnDropDown := cmbMakeTargetDropDown;
   end;
 
   // Точки останова: щелчок по полосе номеров строк
@@ -66161,6 +66189,89 @@ begin
   UpdateBuildBar;
   // Фокус - в редактор, как у переключателя сборщика
   if not cmbLazBits.DroppedDown and RichEdit1.CanFocus then
+    RichEdit1.SetFocus;
+end;
+
+// Список целей make в рамке Project: цели Makefile проекта (MakeTargets),
+// выбрана цель проекта; пустая цель проекта - первая цель Makefile (цель
+// make по умолчанию). Заполняется заново, когда сменился Makefile или его
+// время (AForce - всегда: при раскрытии списка)
+procedure TForm1.FillMakeTargetCombo(const ASettings: TMakeSettings;
+                                     AForce: Boolean);
+var
+  FilePath, Key: string;
+  Index: Integer;
+begin
+  if cmbMakeTarget = nil then
+    Exit;
+  FilePath := MakeFilePath(ASettings);
+  Key := FilePath;
+  if (FilePath <> '') and FileExists(FilePath) then
+    Key := Key + '|' + IntToStr(FileAge(FilePath));
+  FBuildBarBusy := True;
+  try
+    if AForce or (Key <> FMakeTargetsKey) then
+    begin
+      MakeTargets(FilePath, cmbMakeTarget.Items);
+      FMakeTargetsKey := Key;
+    end;
+    // цель проекта, которой нет в Makefile, - тоже в списке (её и соберёт)
+    if (ASettings.Target <> '') and
+       (cmbMakeTarget.Items.IndexOf(ASettings.Target) < 0) then
+      cmbMakeTarget.Items.Add(ASettings.Target);
+    if ASettings.Target = '' then
+    begin
+      if cmbMakeTarget.Items.Count > 0 then
+        cmbMakeTarget.ItemIndex := 0
+      else
+        cmbMakeTarget.ItemIndex := -1;
+    end
+    else
+    begin
+      Index := cmbMakeTarget.Items.IndexOf(ASettings.Target);
+      cmbMakeTarget.ItemIndex := Index;
+    end;
+  finally
+    FBuildBarBusy := False;
+  end;
+  cmbMakeTarget.Hint := 'Цель make для ' + ExtractFileName(FilePath) +
+    ' (цели - из Makefile). Выбор запоминается в проекте - то же, что ' +
+    '"Цель" в Project - Properties';
+end;
+
+procedure TForm1.cmbMakeTargetDropDown(Sender: TObject);
+var
+  MakeCfg: TMakeSettings;
+begin
+  // Makefile могли изменить (git pull, правка) - цели читаются заново
+  if MakeSettingsOf(BuildProject, MakeCfg) then
+    FillMakeTargetCombo(MakeCfg, True);
+end;
+
+// Выбор цели в рамке Project: [Make] Target проекта (как поле "Цель" в
+// Project Properties); первая цель Makefile пишется своим именем
+procedure TForm1.cmbMakeTargetChange(Sender: TObject);
+var
+  BuildPrj, NewTarget: string;
+  Prj: TProjectIni;
+begin
+  if FBuildBarBusy or (cmbMakeTarget = nil) or
+     (cmbMakeTarget.ItemIndex < 0) then
+    Exit;
+  BuildPrj := BuildProject;
+  if (BuildPrj = '') or not ProjectExists(BuildPrj) then
+    Exit;
+  NewTarget := cmbMakeTarget.Items[cmbMakeTarget.ItemIndex];
+  Prj := TProjectIni.Create(SettingsFileName, BuildPrj);
+  try
+    Prj.WriteString(MakeSection, 'Target', NewTarget);
+  finally
+    Prj.Free;
+  end;
+  Dbg('make ' + BuildPrj + ': цель ' + NewTarget + ' (Project Properties)',
+      clGray);
+  UpdateBuildBar;
+  if not cmbMakeTarget.DroppedDown and RichEdit1.CanFocus then
     RichEdit1.SetFocus;
 end;
 
