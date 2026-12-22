@@ -1241,6 +1241,8 @@ object Form2: TForm2
           'Arduino'
           'C project'
           'CPP project'
+          'Go'
+          'NSIS'
           'WebSite')
         TabOrder = 0
         OnClick = lstCompTypesClick

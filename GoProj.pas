@@ -84,7 +84,8 @@ function GoChooseTargetDir: WideString;
 // Архив Go GoVersion для этой Windows (распаковывает свой 7-Zip ASevenZip)
 function GoPlan(AIs64: Boolean; const ASevenZip: WideString;
   const AOsName: string): TSzPlan;
-// Все найденные go.exe: свой, GOROOT, PATH, Program Files\Go, C:\Go,
+// Все найденные go.exe: свой, переменная GO (путь к go.exe, как у
+// Makefile.unide Walker64), GOROOT, PATH, Program Files\Go, C:\Go,
 // %USERPROFILE%\sdk\go*; свой - первым
 function GoFindAll(AList: TStrings): Integer;
 // "go version go1.20.14 windows/amd64" -> 1, 20; не разобрать - False
@@ -102,6 +103,8 @@ function GoModuleName(const AModDir: string): string;
 function GoFilesIn(const ADir: string): string;
 procedure GoLoadSettings(APrj: TProjectIni; const AProjectDir: string;
                          var ASettings: TGoSettings);
+// Пустые настройки (go.exe выбирается как без проекта)
+function GoEmptySettings: TGoSettings;
 procedure GoSaveSettings(APrj: TProjectIni; const ASettings: TGoSettings);
 // Настройки для одиночного файла AFile вне проекта Go: модуль с go.mod
 // выше - он, иначе только этот файл
@@ -266,6 +269,7 @@ begin
   Dirs := TStringList.Create;
   try
     Candidates.Add(GoLocalExe);
+    Candidates.Add(Trim(GetEnvironmentVariable('GO')));
     RootDir := GetEnvironmentVariable('GOROOT');
     if RootDir <> '' then
       Candidates.Add(IncludeTrailingPathDelimiter(RootDir) + 'bin' +
@@ -505,6 +509,19 @@ begin
     ASettings.Package := GoFilesIn(ASettings.PkgDir);
   if ASettings.Output = '' then
     ASettings.Output := GoDefaultOutput(ASettings.PkgDir);
+end;
+
+function GoEmptySettings: TGoSettings;
+begin
+  Result.ProjectDir := '';
+  Result.PkgDir := '';
+  Result.Package := '';
+  Result.Output := '';
+  Result.Flags := '';
+  Result.Tool := '';
+  Result.Cgo := False;
+  Result.RunArgs := '';
+  Result.RunDir := '';
 end;
 
 procedure GoLoadSettings(APrj: TProjectIni; const AProjectDir: string;

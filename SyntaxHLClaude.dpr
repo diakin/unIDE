@@ -132,6 +132,7 @@ uses
   MakeProj in 'MakeProj.pas',
   GoProj in 'GoProj.pas',
   CMakeTool in 'CMakeTool.pas',
+  NsisTool in 'NsisTool.pas',
   ArdSimFonts in 'ArdSimFonts.pas',
   ArdGlyphPanel in 'ArdGlyphPanel.pas',
   ArdSimHost in 'ArdSimHost.pas',
