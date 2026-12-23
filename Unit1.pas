@@ -4351,7 +4351,10 @@ type
     procedure NsisFindInstallClick(Sender: TObject);
     // Список компиляторов (IDE Options - Compilers): путь инструмента
     function  CompToolSetting(const AType, AKey: string): string;
-    procedure CompToolRegister(const AType, AKey, AExe: string);
+    procedure CompToolRegister(const AType, AKey, AExe: string;
+                               AForce: Boolean = False);
+    function  GoExeIsNeeded(const AExe: string;
+                            var AMajor, AMinor: Integer): Boolean;
     procedure MakeToolsEnv(var AGo, ALazbuild, AMakensis: string);
     function  CompileGo: Boolean;
     procedure GoRunProgram;
@@ -67911,7 +67914,8 @@ end;
 
 // Записать AExe в поле AKey, если поле пустое или там файла нет; заданный
 // вручную путь к существующему файлу не меняется
-procedure TForm1.CompToolRegister(const AType, AKey, AExe: string);
+procedure TForm1.CompToolRegister(const AType, AKey, AExe: string;
+                                  AForce: Boolean);
 var
   Ini: TIniFile;
   Current: string;
@@ -67924,7 +67928,7 @@ begin
     if CompareText(ExpandFileName(Current), ExpandFileName(AExe)) = 0 then
       LogComp('Список компиляторов (IDE Options - Compilers - ' + AType +
               '): ' + Current)
-    else if FileExists(Current) then
+    else if FileExists(Current) and not AForce then
     begin
       LogComp('Список компиляторов (IDE Options - Compilers - ' + AType +
               '): задан ' + Current + ' - он и остаётся; сборка берёт его');
@@ -68166,25 +68170,75 @@ end;
 
 // Instruments - Find or Install Go: все найденные с версией; подходящего
 // этой Windows нет - установка своего
+// Go для Find or Install: отвечает, работает в этой Windows и не старше
+// GoVersion по двум первым числам (1.20): go.mod проектов требует свою
+// версию (Walker64: go 1.20), старый Go из Program Files их не соберёт
+function TForm1.GoExeIsNeeded(const AExe: string;
+                              var AMajor, AMinor: Integer): Boolean;
+var
+  Output: string;
+  NeedMajor, NeedMinor: Integer;
+  OsInfo: TSzOsInfo;
+begin
+  Result := False;
+  AMajor := 0;
+  AMinor := 0;
+  if (AExe = '') or not FileExists(AExe) then
+    Exit;
+  if DevRunCapture(AExe, 'version', 20000, Output) <> 0 then
+    Exit;
+  if not GoParseVersion(DevFirstLine(Output), AMajor, AMinor) then
+    Exit;
+  {$IFNDEF UNIX}
+  SzGetOsInfo(OsInfo);
+  if not GoVersionFitsOs(AMajor, AMinor, OsInfo.Major, OsInfo.Minor) then
+    Exit;
+  {$ENDIF}
+  if not GoParseVersion('go' + GoVersion, NeedMajor, NeedMinor) then
+    Exit;
+  Result := (AMajor > NeedMajor) or
+            ((AMajor = NeedMajor) and (AMinor >= NeedMinor));
+end;
+
+// Instruments - Find or Install Go: все найденные go.exe с версией; Go не
+// старше GoVersion (1.20), который работает в этой Windows, нет - установка
+// своего. Подходящий самый новый или поставленный - в список компиляторов
+// (Go - go.exe); там Go старше 1.20 - заменяется
 procedure TForm1.GoFindInstallClick(Sender: TObject);
 var
   Found: TStringList;
-  ItemIdx: Integer;
-  AnyFits: Boolean;
-  OwnExe: string;
+  ItemIdx, GoMajor, GoMinor, BestMajor, BestMinor: Integer;
+  BestExe, OwnExe, Current: string;
+  CurrentOld: Boolean;
 begin
   if FBusyDepth > 0 then
     Exit;
   ShowCompLog;
-  AnyFits := False;
+  BestExe := '';
+  BestMajor := -1;
+  BestMinor := -1;
   Found := TStringList.Create;
   try
     GoFindAll(Found);
     for ItemIdx := 0 to Found.Count - 1 do
     begin
       LogComp('Go: ' + Found[ItemIdx]);
-      if GoCheckExe(Found[ItemIdx]) then
-        AnyFits := True;
+      if not GoCheckExe(Found[ItemIdx]) then
+        Continue;
+      if not GoExeIsNeeded(Found[ItemIdx], GoMajor, GoMinor) then
+      begin
+        if GoMajor > 0 then
+          LogComp('  старше Go ' + GoVersion + ': go.mod с go 1.20 и ' +
+                  'новее (Walker64) им не собрать');
+        Continue;
+      end;
+      if (GoMajor > BestMajor) or
+         ((GoMajor = BestMajor) and (GoMinor > BestMinor)) then
+      begin
+        BestExe := Found[ItemIdx];
+        BestMajor := GoMajor;
+        BestMinor := GoMinor;
+      end;
     end;
     if Found.Count = 0 then
       LogComp('Go не найден (свой tools\go, переменная GO, GOROOT, PATH, ' +
@@ -68196,18 +68250,20 @@ begin
   finally
     Found.Free;
   end;
-  if AnyFits then
+  // в списке компиляторов Go старше 1.20 (или его файла нет) - заменить
+  Current := CompToolSetting('Go', 'GoFile');
+  CurrentOld := (Current <> '') and
+                not GoExeIsNeeded(Current, GoMajor, GoMinor);
+  if BestExe <> '' then
   begin
-    OwnExe := GoToolOf(GoEmptySettings);
-    if OwnExe <> '' then
-      CompToolRegister('Go', 'GoFile', OwnExe);
+    CompToolRegister('Go', 'GoFile', BestExe, CurrentOld);
     Exit;
   end;
   OwnExe := GoEnsure(True);
   if OwnExe <> '' then
   begin
     LogComp('Готово: ' + OwnExe);
-    CompToolRegister('Go', 'GoFile', OwnExe);
+    CompToolRegister('Go', 'GoFile', OwnExe, True);
   end;
 end;
 
