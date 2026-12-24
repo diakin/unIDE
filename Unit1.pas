@@ -77,6 +77,7 @@ uses
   GoProj,         // проект Go: go build, свой Go 1.20.14 (tools\go)
   CMakeTool,      // свой CMake 3.31 (tools\cmake), поиск cmake и ninja
   NsisTool,       // свой NSIS 3 (tools\nsis), поиск makensis
+  PwshTool,       // свой PowerShell 7 (tools\pwsh), поиск pwsh
   ArdSimHost,     // вкладка Emulator: скетч, собранный ArdSim, в правой панели
   ArdWinMap,      // карта окон скетча: switch (WinState), меню, переходы
   ArdWinMapView,  // окно карты окон (Arduino - Window Map)
@@ -4349,6 +4350,11 @@ type
     function  NsisEnsure(AAsk: Boolean): string;
     function  NsisToolExe: string;
     procedure NsisFindInstallClick(Sender: TObject);
+    // PowerShell 7 (PwshTool): свой PowerShell в меню Instruments
+    function  PwshCheckExe(const AExe: string; ALog: Boolean): Boolean;
+    function  PwshEnsure(AAsk: Boolean): string;
+    function  PwshToolExe: string;
+    procedure PwshFindInstallClick(Sender: TObject);
     // Список компиляторов (IDE Options - Compilers): путь инструмента
     function  CompToolSetting(const AType, AKey: string): string;
     procedure CompToolRegister(const AType, AKey, AExe: string;
@@ -68146,6 +68152,221 @@ begin
   end;
 end;
 
+// pwsh --version: ответ - в журнал (ALog); True - ответил и это PowerShell 7
+function TForm1.PwshCheckExe(const AExe: string; ALog: Boolean): Boolean;
+var
+  Output, VersionLine: string;
+  RunCode, VerMajor, VerMinor: Integer;
+begin
+  Result := False;
+  // Первый запуск pwsh в Windows 7 бывает долгим - 30 с
+  RunCode := DevRunCapture(AExe, '--version', 30000, Output);
+  VersionLine := DevFirstLine(Output);
+  if RunCode <> 0 then
+  begin
+    if ALog then
+    begin
+      if RunCode = -2 then
+        LogComp('  pwsh --version: не ответил за 30 с')
+      else if RunCode = -1 then
+        LogComp('  pwsh --version: не запустился - ' + Output)
+      else
+        LogComp('  pwsh --version: код ' + IntToStr(RunCode) + ' - ' +
+                VersionLine);
+    end;
+    Exit;
+  end;
+  if ALog then
+    LogComp('  ' + VersionLine);
+  if not PwshParseVersion(VersionLine, VerMajor, VerMinor) then
+  begin
+    if ALog then
+      LogComp('  версия не разобрана');
+    Exit;
+  end;
+  Result := VerMajor >= PwshNeedMajor;
+  if not Result and ALog then
+    LogComp('  старый: нужен PowerShell ' + IntToStr(PwshNeedMajor));
+end;
+
+// pwsh для работы: из списка компиляторов, иначе свой tools\pwsh, иначе
+// первый найденный PowerShell 7. Не найден - пусто
+function TForm1.PwshToolExe: string;
+var
+  Found: TStringList;
+  ItemIdx: Integer;
+begin
+  Result := CompToolSetting('PowerShell', 'PwshFile');
+  if (Result <> '') and FileExists(Result) then
+    Exit;
+  Result := PwshLocalExe;
+  if Result <> '' then
+    Exit;
+  Found := TStringList.Create;
+  try
+    PwshFindAll(Found);
+    for ItemIdx := 0 to Found.Count - 1 do
+      if PwshCheckExe(Found[ItemIdx], False) then
+      begin
+        Result := Found[ItemIdx];
+        Exit;
+      end;
+  finally
+    Found.Free;
+  end;
+end;
+
+// pwsh.exe своего PowerShell; нет - (AAsk) вопрос и установка PowerShell
+// для этой Windows (и своего 7-Zip). Отказ или не вышло - пусто
+function TForm1.PwshEnsure(AAsk: Boolean): string;
+var
+  OsInfo: TSzOsInfo;
+  Target, SevenZip, Note, ErrText, PwshVer, PwshArch: string;
+  Need7Zip: Boolean;
+  Stage7Zip, StagePwsh: Integer;
+  Plan: TSzPlan;
+begin
+  Result := PwshLocalExe;
+  if (Result <> '') or not AAsk then
+    Exit;
+  ShowCompLog;
+  {$IFDEF UNIX}
+  LogComp('PowerShell: на Linux - пакет powershell из репозитория ' +
+          'packages.microsoft.com или snap install powershell --classic');
+  Exit;
+  {$ENDIF}
+  SzGetOsInfo(OsInfo);
+  if not OsInfo.IsNT or (OsInfo.Major < 6) or
+     ((OsInfo.Major = 6) and (OsInfo.Minor < 1)) then
+  begin
+    LogComp('PowerShell 7: свой PowerShell ставится в Windows 7 и новее, ' +
+            'здесь ' + OsInfo.Name + '. Выпуски - ' + PwshPage);
+    Exit;
+  end;
+  PwshVer := PwshVersionFor(OsInfo.Major);
+  PwshArch := PwshArchFor(OsInfo);
+  SevenZip := string(SzLocalExe);
+  if not PwshPlan(PwshVer, PwshArch, SevenZip, OsInfo.Name, Plan) then
+  begin
+    LogComp('PowerShell ' + PwshVer + ': нет архива для ' + PwshArch +
+            '. Выпуски - ' + PwshPage);
+    Exit;
+  end;
+  Target := string(PwshChooseTargetDir);
+  if Target = '' then
+  begin
+    LogComp('PowerShell: нет папки для установки - в ' +
+            string(PwshAppDir) + ' и ' + string(PwshUserDir) +
+            ' не записать');
+    Exit;
+  end;
+  Need7Zip := SevenZip = '';
+  Note := '';
+  if Need7Zip then
+    Note := #13#10'Сначала будет скачан свой 7-Zip unIDE (около 2 МБ): им ' +
+            'распаковывается архив PowerShell.';
+  if OsInfo.Major < 10 then
+    Note := Note + #13#10#13#10'Для ' + OsInfo.Name + ' - PowerShell ' +
+            PwshVer + ': PowerShell 7.3 и новее в Windows 7 не работают.';
+  if MessageDlg('9845:PowerShell 7 не найден.'#13#10#13#10'Скачать ' +
+                'PowerShell ' + PwshVer + ' (' + PwshArch + ', около ' +
+                IntToStr(PwshZipSize(PwshVer, PwshArch) div 1000000) +
+                ' МБ, распакованный - около 260 МБ) с GitHub и распаковать ' +
+                'в ' + Target + '?' + Note + #13#10#13#10'В системе ничего ' +
+                'не ставится: ни реестра, ни PATH. SHA-256 архива сверяется.',
+                mtConfirmation, [mbOK, mbCancel], 0) <> mrOk then
+    Exit;
+  CompDlgOpen('PowerShell ' + PwshVer);
+  FCompDlg.Caption := 'Установка PowerShell';
+  Stage7Zip := -1;
+  if Need7Zip then
+    Stage7Zip := FCompDlg.AddStage('7-Zip ' + SzVersion, 10);
+  StagePwsh := FCompDlg.AddStage('PowerShell ' + PwshVer, 90);
+  BusyBegin('Установка PowerShell');
+  try
+    if Need7Zip then
+    begin
+      SevenZip := RosSetup7Zip(Stage7Zip);
+      if SevenZip = '' then
+        Exit;
+      PwshPlan(PwshVer, PwshArch, SevenZip, OsInfo.Name, Plan);
+    end;
+    FCompDlg.StartStage(StagePwsh, 0, 'скачивание');
+    FRosInstallStage := StagePwsh;
+    LogComp('PowerShell: скачивание ' + Plan.Files[0].Url1 + ', затем ' +
+            'распаковка в ' + Target);
+    if not SzInstallPlanSync(Target, Plan, RosInstallProgress, ErrText) then
+    begin
+      FCompDlg.EndStage(StagePwsh, False, ErrText);
+      LogComp('PowerShell: не установлен - ' + ErrText + '. Выпуски: ' +
+              PwshPage);
+      Exit;
+    end;
+    Result := PwshLocalExe;
+    FCompDlg.EndStage(StagePwsh, Result <> '', 'PowerShell ' + PwshVer);
+    if Result = '' then
+      LogComp('PowerShell: ' + PwshExeName + ' после установки не найден')
+    else
+    begin
+      LogComp('PowerShell ' + PwshVer + ': ' + Result);
+      PwshCheckExe(Result, True);
+    end;
+  finally
+    BusyEnd('Установка PowerShell', Result <> '');
+    if FCompDlg.AbortRequested then
+      FCompDlg.FinishBuild(False, 'Остановлено')
+    else if Result <> '' then
+      FCompDlg.FinishBuild(True, 'Установлено')
+    else
+      FCompDlg.FinishBuild(False, 'Не установлено, подробности - ' +
+                           'Compilation log');
+  end;
+end;
+
+// Instruments - Find or Install PowerShell 7: все найденные pwsh с версией;
+// PowerShell 7 нет - установка своего. Найденный или поставленный - в
+// список компиляторов (PowerShell - pwsh.exe)
+procedure TForm1.PwshFindInstallClick(Sender: TObject);
+var
+  Found: TStringList;
+  ItemIdx: Integer;
+  AnyFits: Boolean;
+  OwnExe: string;
+begin
+  if FBusyDepth > 0 then
+    Exit;
+  ShowCompLog;
+  AnyFits := False;
+  Found := TStringList.Create;
+  try
+    PwshFindAll(Found);
+    for ItemIdx := 0 to Found.Count - 1 do
+    begin
+      LogComp('PowerShell: ' + Found[ItemIdx]);
+      if PwshCheckExe(Found[ItemIdx], True) then
+        AnyFits := True;
+    end;
+    if Found.Count = 0 then
+      LogComp('PowerShell 7 не найден (свой tools\pwsh, PATH, ' +
+              'Program Files\PowerShell\7)');
+  finally
+    Found.Free;
+  end;
+  if AnyFits then
+  begin
+    OwnExe := PwshToolExe;
+    if OwnExe <> '' then
+      CompToolRegister('PowerShell', 'PwshFile', OwnExe);
+    Exit;
+  end;
+  OwnExe := PwshEnsure(True);
+  if OwnExe <> '' then
+  begin
+    LogComp('Готово: ' + OwnExe);
+    CompToolRegister('PowerShell', 'PwshFile', OwnExe);
+  end;
+end;
+
 // Пути для переменных GO, LAZBUILD и MAKENSIS сборки make: поле списка
 // компиляторов; не задано, а переменная уже есть в среде (задана в Windows)
 // - пусто, переменная остаётся как есть; иначе найденный инструмент. Пусто
@@ -82816,6 +83037,10 @@ end;
 procedure TForm1.InstrBuildMenu;
 var
   MenuItem: TMenuItem;
+  {$IFNDEF UNIX}
+  OsInfo: TSzOsInfo;
+  PwshVer: string;
+  {$ENDIF}
 
   function NewItem(const ACaption, AHint: string;
                    AClick: TNotifyEvent): TMenuItem;
@@ -82890,6 +83115,25 @@ begin
     'или поставленный makensis записывается в IDE Options - Compilers - ' +
     'NSIS, сборка make передаёт его переменной MAKENSIS (Walker64: цель ' +
     'installer); в реестр и PATH ничего не пишется', NsisFindInstallClick);
+  NewItem('-', '', nil);
+  {$IFDEF UNIX}
+  NewItem('Find PowerShell 7...', 'Найти pwsh (PATH, /usr/bin, ' +
+    '/opt/microsoft/powershell/7, /snap/bin) и проверить pwsh ' +
+    '--version; на Linux PowerShell ставится пакетом системы',
+    PwshFindInstallClick);
+  {$ELSE}
+  SzGetOsInfo(OsInfo);
+  PwshVer := PwshVersionFor(OsInfo.Major);
+  NewItem('Find or Install PowerShell ' + PwshVer + ' (tools\pwsh)...',
+    'Найти PowerShell 7 (свой tools\pwsh, PATH, Program Files\' +
+    'PowerShell\7) и проверить pwsh --version; нет - скачать zip ' +
+    'PowerShell ' + PwshVer + ' с GitHub (около 100 МБ) в ' +
+    'tools\pwsh: в Windows 7 - ' + PwshVersionWin7 + ' (7.3 и новее ' +
+    'там не работают), в Windows 10 и новее - ' + PwshVersionNew +
+    ' (LTS). Найденный или поставленный pwsh.exe записывается в IDE ' +
+    'Options - Compilers - PowerShell; в реестр и PATH ничего не ' +
+    'пишется', PwshFindInstallClick);
+  {$ENDIF}
 end;
 
 // Программа AExe с параметрами AArgs: первая строка ответа - в журнал

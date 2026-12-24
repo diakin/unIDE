@@ -1243,6 +1243,7 @@ object Form2: TForm2
           'CPP project'
           'Go'
           'NSIS'
+          'PowerShell'
           'WebSite')
         TabOrder = 0
         OnClick = lstCompTypesClick

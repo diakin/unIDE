@@ -3783,6 +3783,12 @@ begin
       // NSIS
       Fields.Add('MakensisFile|makensis.exe');
     end
+    else if AType = 'PowerShell' then
+    begin
+      // pwsh.exe - PowerShell 7; пусто - свой tools\pwsh или найденный.
+      // Заполняет Instruments - Find or Install PowerShell
+      Fields.Add('PwshFile|pwsh.exe');
+    end
     else if AType = 'WebSite' then
     begin
       Fields.Add('BrowserFile|Browser (exe)');
@@ -3982,7 +3988,7 @@ begin
       'прочие ключи fpc через пробел, например -O3.';
   end;
 
-  if (AType = 'Go') or (AType = 'NSIS') then
+  if (AType = 'Go') or (AType = 'NSIS') or (AType = 'PowerShell') then
   begin
     Lbl := TLabel.Create(Self);
     Lbl.Parent := pnlCompPage;
@@ -4003,6 +4009,14 @@ begin
         'Поле заполняет Instruments - Find or Install Go. Переменные make ' +
         'ставятся только на время сборки; в Windows ничего не пишется. ' +
         'Поле пустое, а GO задана в Windows (setx) - остаётся она.'
+    else if AType = 'PowerShell' then
+      Lbl.Caption :=
+        'pwsh.exe - PowerShell 7. Пусто - свой tools\pwsh, иначе первый ' +
+        'найденный (PATH, Program Files\PowerShell\7).' + #13#10#13#10 +
+        'Поле заполняет Instruments - Find or Install PowerShell: в ' +
+        'Windows 7 ставится PowerShell 7.2.24 (7.3 и новее там не ' +
+        'работают), в Windows 10 и новее - 7.6 LTS. В реестр, PATH и ' +
+        'переменные Windows ничего не пишется.'
     else
       Lbl.Caption :=
         'makensis.exe - NSIS 3 для make-проектов, которые собирают ' +
