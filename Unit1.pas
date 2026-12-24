@@ -77,6 +77,7 @@ uses
   GoProj,         // проект Go: go build, свой Go 1.20.14 (tools\go)
   CMakeTool,      // свой CMake 3.31 (tools\cmake), поиск cmake и ninja
   NsisTool,       // свой NSIS 3 (tools\nsis), поиск makensis
+  PathEdit,       // PATH Windows: чтение, запись, окно правки (Instruments - Edit PATH)
   PwshTool,       // свой PowerShell 7 (tools\pwsh), поиск pwsh
   ArdSimHost,     // вкладка Emulator: скетч, собранный ArdSim, в правой панели
   ArdWinMap,      // карта окон скетча: switch (WinState), меню, переходы
@@ -3761,6 +3762,8 @@ type
     procedure RosRunImage;
     function  GitEnsure: string;
     function  GitInstallOwn(const AIntro: string; AAsk: Boolean): string;
+    procedure GitOfferPath(const ARoot: string);
+    procedure PathEditClick(Sender: TObject);
     function  GitRunPostInstall(const ARoot: string): Boolean;
     function  RufusEnsure: string;
     // MinGW-w64 (MingwTool): свой g++ в tools\mingw, меню Instruments
@@ -67129,6 +67132,23 @@ begin
     end;
   end;
   {$IFNDEF UNIX}
+  // 24.12.2026: <корень Git>\cmd - в PATH сборки всегда, когда Git найден
+  // (системный, если работает в этой Windows, иначе свой tools\git): git
+  // для Makefile (Walker64: номер сборки - git rev-list --count HEAD); без
+  // него в PATH сборки оставался только git из PATH Windows
+  if Result <> '' then
+  begin
+    GitRoot := string(GitFindRoot(GitHow));
+    if (GitRoot <> '') and
+       DirectoryExists(IncludeTrailingPathDelimiter(GitRoot) + 'cmd') then
+    begin
+      if ABinDirs <> '' then
+        ABinDirs := ABinDirs + ';';
+      ABinDirs := ABinDirs + IncludeTrailingPathDelimiter(GitRoot) + 'cmd';
+      LogComp('Git cmd:     ' + IncludeTrailingPathDelimiter(GitRoot) +
+              'cmd (' + GitHow + ')');
+    end;
+  end;
   // Почему usr\bin не попал в PATH - в журнал (17.12.2026: Git в системе
   // был, а в PATH сборки Walker64 usr\bin не оказалось)
   if (Result <> '') and not ASettings.GitSh then
@@ -82556,7 +82576,9 @@ begin
   Local := string(GitLocalRoot);
   if (Installed = '') and (Local = '') then
   begin
-    GitEnsure;
+    Local := GitEnsure;
+    if Local <> '' then
+      GitOfferPath(Local);
     Exit;
   end;
   Text := '';
@@ -82617,9 +82639,112 @@ begin
   if MessageDlg('9825:' + Text, mtConfirmation, [mbYes, mbNo], 0) <> mrYes then
   begin
     LogComp('Git: переустановка отменена');
+    if Used <> '' then
+      GitOfferPath(Used);
     Exit;
   end;
-  GitInstallOwn('', False);
+  Used := GitInstallOwn('', False);
+  if Used <> '' then
+    GitOfferPath(Used);
+end;
+
+// 24.12.2026: git в PATH Windows (для cmd и других программ; сборка make
+// получает свой Git сама). Смотрятся сохранённые PATH системы и
+// пользователя (реестр, PathEdit), не PATH этого процесса. Работающего
+// git.exe нет - вопрос и <ARoot>\cmd в конец PATH пользователя. Git, который
+// в этой Windows не работает (2.47 и новее в Windows 7), стоит раньше -
+// сказать: он будет найден первым. Править PATH - Instruments - Edit PATH
+procedure TForm1.GitOfferPath(const ARoot: string);
+{$IFNDEF UNIX}
+var
+  UserPath, CmdDir, Dir, GitDirRoot, Broken, Working, NewPath: string;
+  Dirs: TStringList;
+  DirIndex: Integer;
+  OsInfo: TSzOsInfo;
+
+  // корень Git по папке с git.exe: <корень>\cmd, \bin, \mingw64\bin
+  function RootOfDir(const ADir: string): string;
+  var
+    Base: string;
+  begin
+    Base := ExcludeTrailingPathDelimiter(ADir);
+    if SameText(ExtractFileName(Base), 'bin') and
+       SameText(ExtractFileName(ExtractFileDir(Base)), 'mingw64') then
+      Result := ExtractFileDir(ExtractFileDir(Base))
+    else
+      Result := ExtractFileDir(Base);
+  end;
+
+begin
+  if ARoot = '' then
+    Exit;
+  CmdDir := IncludeTrailingPathDelimiter(ARoot) + 'cmd';
+  UserPath := PathUserRead;
+  SzGetOsInfo(OsInfo);
+  Broken := '';
+  Working := '';
+  Dirs := TStringList.Create;
+  try
+    PathSplit(PathSystemRead + ';' + UserPath, Dirs);
+    for DirIndex := 0 to Dirs.Count - 1 do
+    begin
+      Dir := PathExpand(Dirs[DirIndex]);
+      if not FileExists(IncludeTrailingPathDelimiter(Dir) + 'git.exe') then
+        Continue;
+      GitDirRoot := RootOfDir(Dir);
+      if GitRootFitsOs(WideString(GitDirRoot)) then
+      begin
+        Working := Dir;
+        Break;
+      end;
+      if Broken = '' then
+        Broken := Dir;
+    end;
+  finally
+    Dirs.Free;
+  end;
+  if Working <> '' then
+  begin
+    LogComp('Git: в PATH Windows есть git: ' + Working);
+    Exit;
+  end;
+  if Broken <> '' then
+    LogComp('Git: в PATH Windows git только из ' + Broken + ' - в ' +
+            OsInfo.Name + ' он не работает');
+  if MessageDlg('9846:В PATH Windows нет git, который работает в этой ' +
+      'Windows' + IfThen(Broken <> '', ' (есть ' + Broken + ' - он не ' +
+      'запускается)', '') + '.'#13#10#13#10'Добавить ' + CmdDir + ' в PATH ' +
+      'пользователя? Тогда git найдут cmd и другие программы (сборка make ' +
+      'в unIDE берёт свой Git и без этого). Править PATH потом - ' +
+      'Instruments - Edit PATH.' + IfThen(Broken <> '',
+      #13#10#13#10'Системный PATH идёт раньше пользовательского: ' + Broken +
+      ' будет найден первым, пока тот Git не удалён (Панель управления - ' +
+      'Программы и компоненты - Git).', ''), mtConfirmation, [mbYes, mbNo],
+      0) <> mrYes then
+  begin
+    LogComp('Git: PATH Windows не изменён');
+    Exit;
+  end;
+  NewPath := UserPath;
+  if (NewPath <> '') and (NewPath[Length(NewPath)] <> ';') then
+    NewPath := NewPath + ';';
+  NewPath := NewPath + CmdDir;
+  if PathUserWrite(NewPath) then
+    LogComp('Git: в PATH пользователя добавлено ' + CmdDir + ' (новые ' +
+            'программы видят его сразу; открытые окна cmd - после ' +
+            'перезапуска)')
+  else
+    LogComp('Git: PATH не записан (HKCU\Environment)');
+end;
+{$ELSE}
+begin
+end;
+{$ENDIF}
+
+// Instruments - Edit PATH: окно правки PATH пользователя (PathEdit)
+procedure TForm1.PathEditClick(Sender: TObject);
+begin
+  PathEditDialog;
 end;
 
 // ---------------------------------------------------------------------------
@@ -83063,7 +83188,13 @@ begin
     ' (tools\git)...';
   mToolGitInstall.Hint := 'Найти Git for Windows в системе; нет - скачать ' +
     'свой PortableGit ' + GitVersion + ' в tools\git (последний для ' +
-    'Windows 7), в реестр и PATH ничего не пишется';
+    'Windows 7); git не в PATH Windows - предложит добавить tools\git\cmd ' +
+    'в PATH пользователя';
+  {$IFNDEF UNIX}
+  NewItem('Edit PATH...', 'PATH пользователя Windows: добавить папку, ' +
+    'изменить, удалить, порядок, убрать несуществующие; системный PATH - ' +
+    'для просмотра (менять его - с правами администратора)', PathEditClick);
+  {$ENDIF}
 
   NewItem('-', '', nil);
   NewItem('Find or Install MinGW 32-bit (GCC ' + MgwVersion +

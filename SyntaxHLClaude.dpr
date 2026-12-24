@@ -133,6 +133,7 @@ uses
   GoProj in 'GoProj.pas',
   CMakeTool in 'CMakeTool.pas',
   NsisTool in 'NsisTool.pas',
+  PathEdit in 'PathEdit.pas',
   PwshTool in 'PwshTool.pas',
   ArdSimFonts in 'ArdSimFonts.pas',
   ArdGlyphPanel in 'ArdGlyphPanel.pas',
